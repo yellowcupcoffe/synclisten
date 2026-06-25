@@ -7,6 +7,8 @@ import { useState, useRef, useEffect } from "react";
  */
 export default function ChatPanel({ messages, userName, onSend, socketId }) {
   const [text, setText] = useState("");
+  const [error, setError] = useState("");
+  const [isSending, setIsSending] = useState(false);
   const scrollRef = useRef(null);
   const inputRef = useRef(null);
 
@@ -17,11 +19,23 @@ export default function ChatPanel({ messages, userName, onSend, socketId }) {
     }
   }, [messages.length]);
 
-  const handleSend = () => {
+  const handleSend = async () => {
     const trimmed = text.trim();
-    if (!trimmed) return;
-    onSend(trimmed);
-    setText("");
+    if (!trimmed || isSending) return;
+
+    setIsSending(true);
+    setError("");
+
+    const result = await onSend(trimmed);
+    setIsSending(false);
+
+    if (result?.success) {
+      setText("");
+      inputRef.current?.focus();
+      return;
+    }
+
+    setError(result?.error || "Message did not send. Try again.");
     inputRef.current?.focus();
   };
 
@@ -131,15 +145,22 @@ export default function ChatPanel({ messages, userName, onSend, socketId }) {
             autoComplete="off"
           />
           <button
+            type="button"
             onClick={handleSend}
-            disabled={!text.trim()}
+            disabled={!text.trim() || isSending}
             className="absolute right-2 top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg bg-gradient-to-br from-secondary-container to-secondary flex items-center justify-center disabled:opacity-20 transition-opacity hover:scale-105 active:scale-95"
+            title="Send message"
           >
             <span className="material-symbols-outlined text-white text-[18px]">
               send
             </span>
           </button>
         </div>
+        {error && (
+          <p className="mt-2 text-[11px] font-semibold text-error">
+            {error}
+          </p>
+        )}
       </div>
     </div>
   );

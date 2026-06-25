@@ -193,7 +193,23 @@ export default function RoomScreen({ userName, roomCode, initialRoomState, onLea
 
   /* ─── Chat ───────────────────────────────────── */
   const handleSendMessage = useCallback((text) => {
-    socket.emit("send-message", { text });
+    return new Promise((resolve) => {
+      socket.timeout(8000).emit("send-message", { text }, (err, res) => {
+        if (err) {
+          resolve({ success: false, error: "Server took too long to send it." });
+          return;
+        }
+
+        if (res?.success) {
+          if (res.message) {
+            setChatMessages((prev) => mergeMessages(prev, [res.message]));
+          }
+          if (res.state) setRoomState(res.state);
+        }
+
+        resolve(res || { success: false, error: "Message did not send." });
+      });
+    });
   }, []);
 
   const clearUnread = useCallback(() => {
@@ -676,12 +692,14 @@ export default function RoomScreen({ userName, roomCode, initialRoomState, onLea
           } md:hidden`}
           style={{ height: "calc(100vh - 200px)" }}
         >
-          <ChatPanel
-            messages={chatMessages}
-            userName={userName}
-            onSend={handleSendMessage}
-            socketId={connectedSocketId}
-          />
+          {activeTab === "chat" && (
+            <ChatPanel
+              messages={chatMessages}
+              userName={userName}
+              onSend={handleSendMessage}
+              socketId={connectedSocketId}
+            />
+          )}
         </section>
       </main>
 

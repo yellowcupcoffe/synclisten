@@ -426,10 +426,12 @@ io.on("connection", (socket) => {
   });
 
   // ── Chat: send message ────────────────────────────────────
-  socket.on("send-message", ({ text }) => {
+  socket.on("send-message", ({ text }, callback) => {
     const room = findRoomBySocket(socket.id);
-    if (!room) return;
-    if (!text || typeof text !== "string" || !text.trim()) return;
+    if (!room) return callback?.({ success: false, error: "Not in a room" });
+    if (!text || typeof text !== "string" || !text.trim()) {
+      return callback?.({ success: false, error: "Message is empty" });
+    }
 
     const user = room.users.find((u) => u.socketId === socket.id);
     const message = {
@@ -448,6 +450,7 @@ io.on("connection", (socket) => {
     }
 
     io.to(room.code).emit("new-message", message);
+    callback?.({ success: true, message, state: serializeRoomState(room) });
   });
 
   // ── Disconnect ────────────────────────────────────────────
