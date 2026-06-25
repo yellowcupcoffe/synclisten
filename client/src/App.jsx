@@ -6,16 +6,19 @@ export default function App() {
   const [screen, setScreen] = useState("lobby"); // 'lobby' | 'room'
   const [userName, setUserName] = useState("");
   const [roomCode, setRoomCode] = useState("");
+  const [initialRoomState, setInitialRoomState] = useState(null);
 
-  const handleJoinedRoom = (name, code) => {
+  const handleJoinedRoom = (name, code, state = null) => {
     setUserName(name);
     setRoomCode(code);
+    setInitialRoomState(state);
     setScreen("room");
   };
 
   const handleLeaveRoom = () => {
     setScreen("lobby");
     setRoomCode("");
+    setInitialRoomState(null);
   };
 
   if (screen === "room" && roomCode) {
@@ -23,6 +26,7 @@ export default function App() {
       <RoomScreen
         userName={userName}
         roomCode={roomCode}
+        initialRoomState={initialRoomState}
         onLeave={handleLeaveRoom}
       />
     );

@@ -11,6 +11,16 @@ export default function LobbyScreen({ onJoined }) {
 
   const needsAccessCode = !import.meta.env.VITE_ACCESS_CODE; // show input only if not baked in
 
+  const emitWithTimeout = (event, payload, callback) => {
+    socket.timeout(8000).emit(event, payload, (err, res) => {
+      if (err) {
+        callback({ success: false, error: "Server took too long to respond. Try again." });
+        return;
+      }
+      callback(res);
+    });
+  };
+
   const handleCreate = () => {
     if (!name.trim()) {
       setError("Enter your name first ✦");
@@ -18,10 +28,10 @@ export default function LobbyScreen({ onJoined }) {
     }
     setLoading(true);
     setError("");
-    socket.emit("create-room", { name: name.trim(), accessCode }, (res) => {
+    emitWithTimeout("create-room", { name: name.trim(), accessCode }, (res) => {
       setLoading(false);
       if (res?.success) {
-        onJoined(name.trim(), res.code);
+        onJoined(name.trim(), res.code, res.state);
       } else {
         setError(res?.error || "Failed to create session.");
       }
@@ -39,13 +49,13 @@ export default function LobbyScreen({ onJoined }) {
     }
     setLoading(true);
     setError("");
-    socket.emit(
+    emitWithTimeout(
       "join-room",
       { code: roomInput.trim().toUpperCase(), name: name.trim(), accessCode },
       (res) => {
         setLoading(false);
         if (res?.success) {
-          onJoined(name.trim(), res.code);
+          onJoined(name.trim(), res.code, res.state);
         } else {
           setError(res?.error || "Could not join. Check the code.");
         }

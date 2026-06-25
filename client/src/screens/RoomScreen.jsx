@@ -9,12 +9,20 @@ import {
   formatTime,
 } from "../utils/youtube";
 
-export default function RoomScreen({ userName, roomCode, onLeave }) {
+function mergeMessages(existing, incoming) {
+  const byId = new Map();
+  for (const msg of existing || []) byId.set(msg.id, msg);
+  for (const msg of incoming || []) byId.set(msg.id, msg);
+  return Array.from(byId.values()).sort((a, b) => a.timestamp - b.timestamp);
+}
+
+export default function RoomScreen({ userName, roomCode, initialRoomState, onLeave }) {
   /* ─── State ──────────────────────────────────── */
   const [roomState, setRoomState] = useState(null);
   const [activeTab, setActiveTab] = useState("playing"); // 'playing' | 'queue' | 'chat'
   const [songUrl, setSongUrl] = useState("");
   const [isAddingSong, setIsAddingSong] = useState(false);
+  const [addSongError, setAddSongError] = useState("");
   const [playerTime, setPlayerTime] = useState(0);
   const [playerDuration, setPlayerDuration] = useState(0);
   const [copied, setCopied] = useState(false);
@@ -28,7 +36,6 @@ export default function RoomScreen({ userName, roomCode, onLeave }) {
   const syncLockRef = useRef(false); // prevent sync loops
   const isLoadingVideoRef = useRef(false); // audio fix: guard during video load
   const syncTimeoutRef = useRef(null); // audio fix: debounce sync
-  const chatLoadedRef = useRef(false); // track if initial messages were loaded
 
   /* ─── Derived ────────────────────────────────── */
   const currentSong = roomState?.currentSong || null;
@@ -57,15 +64,13 @@ export default function RoomScreen({ userName, roomCode, onLeave }) {
   useEffect(() => {
     const handleRoomState = (state) => {
       setRoomState(state);
-      // Load initial messages from room state (for late joiners)
-      if (state.messages && !chatLoadedRef.current) {
-        chatLoadedRef.current = true;
-        setChatMessages(state.messages);
+      if (state.messages) {
+        setChatMessages((prev) => mergeMessages(prev, state.messages));
       }
     };
 
     const handleNewMessage = (msg) => {
-      setChatMessages((prev) => [...prev, msg]);
+      setChatMessages((prev) => mergeMessages(prev, [msg]));
       // Count unread if not on chat tab (mobile) or chat panel closed (desktop)
       if (activeTabRef.current !== "chat" && !showChatDesktopRef.current) {
         setUnreadCount((c) => c + 1);
@@ -79,6 +84,20 @@ export default function RoomScreen({ userName, roomCode, onLeave }) {
       socket.off("new-message", handleNewMessage);
     };
   }, []); // stable: no deps needed, uses refs for latest values
+
+  useEffect(() => {
+    if (initialRoomState) {
+      setRoomState(initialRoomState);
+      setChatMessages((prev) => mergeMessages(prev, initialRoomState.messages || []));
+    }
+
+    socket.timeout(5000).emit("get-room-state", {}, (err, res) => {
+      if (!err && res?.success && res.state) {
+        setRoomState(res.state);
+        setChatMessages((prev) => mergeMessages(prev, res.state.messages || []));
+      }
+    });
+  }, [initialRoomState]);
 
   /* ─── Sync player with server state (FIXED) ──── */
   useEffect(() => {
@@ -218,16 +237,32 @@ export default function RoomScreen({ userName, roomCode, onLeave }) {
     }
 
     setIsAddingSong(true);
-    const info = await fetchVideoInfo(url);
-    socket.emit("add-song", {
-      videoId,
-      title: info?.title || "Unknown Title",
-      thumbnail: info?.thumbnail || getThumbnail(videoId),
-      channelName: info?.channelName || "",
-      duration: 0,
-    });
-    setSongUrl("");
-    setIsAddingSong(false);
+    setAddSongError("");
+    try {
+      const info = await fetchVideoInfo(url, videoId);
+      socket.timeout(8000).emit(
+        "add-song",
+        {
+          videoId,
+          title: info?.title || "Untitled Song",
+          thumbnail: info?.thumbnail || getThumbnail(videoId),
+          channelName: info?.channelName || "",
+          duration: 0,
+        },
+        (err, res) => {
+          setIsAddingSong(false);
+          if (err || !res?.success) {
+            setAddSongError(res?.error || "Could not add that song. Try again.");
+            return;
+          }
+          if (res.state) setRoomState(res.state);
+          setSongUrl("");
+        }
+      );
+    } catch {
+      setIsAddingSong(false);
+      setAddSongError("Could not add that song. Try again.");
+    }
   };
 
   /* ─── Remove song ────────────────────────────── */
@@ -357,7 +392,7 @@ export default function RoomScreen({ userName, roomCode, onLeave }) {
       </nav>
 
       {/* ── MAIN CONTENT ────────────────────────── */}
-      <main className="pt-24 pb-32 px-6 min-h-screen relative overflow-hidden">
+      <main className="pt-24 pb-32 px-6 min-h-screen relative overflow-x-hidden">
         {/* Ambient orb */}
         <div className="orb-pulse absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[500px] h-[500px] pointer-events-none -z-10" />
 
@@ -402,7 +437,7 @@ export default function RoomScreen({ userName, roomCode, onLeave }) {
               {/* Song info */}
               <div className="space-y-2">
                 <h1 className="text-3xl font-headline font-bold tracking-tight text-on-surface">
-                  {currentSong.title}
+                  {currentSong.title || "Untitled Song"}
                 </h1>
                 <p className="text-primary font-medium tracking-wide">
                   {currentSong.channelName}
@@ -525,6 +560,11 @@ export default function RoomScreen({ userName, roomCode, onLeave }) {
               {isAddingSong ? "Adding…" : "Add"}
             </button>
           </div>
+          {addSongError && (
+            <p className="text-xs text-error font-semibold px-1">
+              {addSongError}
+            </p>
+          )}
 
           {/* Queue items */}
           <div className="space-y-3">
@@ -573,7 +613,7 @@ export default function RoomScreen({ userName, roomCode, onLeave }) {
                         !isCurrent ? "opacity-60" : ""
                       }`}
                     >
-                      {song.title}
+                      {song.title || "Untitled Song"}
                     </h4>
                     <p
                       className={`text-[11px] text-outline font-medium ${
@@ -597,7 +637,10 @@ export default function RoomScreen({ userName, roomCode, onLeave }) {
                     </span>
                     {/* Remove button */}
                     <button
-                      onClick={() => handleRemoveSong(song.id)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleRemoveSong(song.id);
+                      }}
                       className="opacity-0 group-hover:opacity-100 transition-opacity text-outline hover:text-error text-sm"
                       title="Remove from queue"
                     >
@@ -649,7 +692,7 @@ export default function RoomScreen({ userName, roomCode, onLeave }) {
             messages={chatMessages}
             userName={userName}
             onSend={handleSendMessage}
-            socketId={socket.id}
+            socketId={connectedSocketId}
           />
         </div>
       )}

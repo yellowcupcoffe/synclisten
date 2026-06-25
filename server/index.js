@@ -83,11 +83,8 @@ function getEstimatedTime(room) {
 }
 
 // ─── Helper: broadcast full room state ─────────────────────────
-function broadcastRoomState(roomCode) {
-  const room = rooms.get(roomCode);
-  if (!room) return;
-
-  const state = {
+function serializeRoomState(room) {
+  return {
     code: room.code,
     users: room.users.map((u) => ({ name: u.name, id: u.socketId })),
     queue: room.queue,
@@ -97,8 +94,13 @@ function broadcastRoomState(roomCode) {
     currentSong: room.currentIndex >= 0 ? room.queue[room.currentIndex] : null,
     messages: room.messages,
   };
+}
 
-  io.to(roomCode).emit("room-state", state);
+function broadcastRoomState(roomCode) {
+  const room = rooms.get(roomCode);
+  if (!room) return;
+
+  io.to(roomCode).emit("room-state", serializeRoomState(room));
 }
 
 // ─── Helper: find room by socket ───────────────────────────────
@@ -113,11 +115,12 @@ function findRoomBySocket(socketId) {
 
 // ─── YouTube oEmbed proxy ──────────────────────────────────────
 app.get("/api/oembed", async (req, res) => {
-  const { url } = req.query;
-  if (!url) return res.status(400).json({ error: "Missing url parameter" });
+  const { url, videoId } = req.query;
+  const youtubeUrl = url || (videoId ? `https://www.youtube.com/watch?v=${videoId}` : "");
+  if (!youtubeUrl) return res.status(400).json({ error: "Missing url parameter" });
 
   try {
-    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`;
+    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(youtubeUrl)}&format=json`;
     const response = await fetch(oembedUrl);
     if (!response.ok) throw new Error("YouTube oEmbed failed");
     const data = await response.json();
@@ -161,7 +164,7 @@ io.on("connection", (socket) => {
     console.log(`✦ Room ${code} created by "${name}" (${socket.id})`);
 
     if (typeof callback === "function") {
-      callback({ success: true, code });
+      callback({ success: true, code, state: serializeRoomState(room) });
     }
 
     broadcastRoomState(code);
@@ -192,7 +195,7 @@ io.on("connection", (socket) => {
     console.log(`✦ "${name}" joined room ${roomCode} (${socket.id})`);
 
     if (typeof callback === "function") {
-      callback({ success: true, code: roomCode });
+      callback({ success: true, code: roomCode, state: serializeRoomState(room) });
     }
 
     io.to(roomCode).emit("user-joined", { name: name || "Guest", id: socket.id });
@@ -213,15 +216,24 @@ io.on("connection", (socket) => {
   });
 
   // ── Add song to queue ─────────────────────────────────────
-  socket.on("add-song", ({ videoId, title, thumbnail, channelName, duration }) => {
+  socket.on("get-room-state", (_payload, callback) => {
     const room = findRoomBySocket(socket.id);
-    if (!room) return;
+    if (!room) return callback?.({ success: false, error: "Not in a room" });
+    callback?.({ success: true, state: serializeRoomState(room) });
+  });
+
+  socket.on("add-song", ({ videoId, title, thumbnail, channelName, duration }, callback) => {
+    const room = findRoomBySocket(socket.id);
+    if (!room) return callback?.({ success: false, error: "Not in a room" });
+    if (!videoId || typeof videoId !== "string") {
+      return callback?.({ success: false, error: "Invalid YouTube video" });
+    }
 
     const user = room.users.find((u) => u.socketId === socket.id);
     const song = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       videoId,
-      title: title || "Unknown Title",
+      title: title?.trim() || "Untitled Song",
       thumbnail: thumbnail || "",
       channelName: channelName || "",
       addedBy: user?.name || "Guest",
@@ -240,6 +252,7 @@ io.on("connection", (socket) => {
     }
 
     broadcastRoomState(room.code);
+    callback?.({ success: true, song, state: serializeRoomState(room) });
   });
 
   // ── Remove song from queue ────────────────────────────────
