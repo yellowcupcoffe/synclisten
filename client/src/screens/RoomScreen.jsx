@@ -16,7 +16,13 @@ function mergeMessages(existing, incoming) {
   return Array.from(byId.values()).sort((a, b) => a.timestamp - b.timestamp);
 }
 
-export default function RoomScreen({ userName, roomCode, initialRoomState, onLeave }) {
+export default function RoomScreen({
+  userName,
+  roomCode,
+  accessCode,
+  initialRoomState,
+  onLeave,
+}) {
   /* ─── State ──────────────────────────────────── */
   const [roomState, setRoomState] = useState(null);
   const [activeTab, setActiveTab] = useState("playing"); // 'playing' | 'queue' | 'chat'
@@ -42,17 +48,50 @@ export default function RoomScreen({ userName, roomCode, initialRoomState, onLea
   const queue = roomState?.queue || [];
   const users = roomState?.users || [];
   const isPlaying = roomState?.isPlaying || false;
+  const queueEnded = Boolean(roomState?.queueEnded);
+  const maxQueueLength = roomState?.maxQueueLength || 100;
+  const queueIsFull = queue.length >= maxQueueLength;
   const myUser = users.find((u) => u.id === socket.id);
   const partnerUser = users.find((u) => u.id !== socket.id);
 
   /* ─── Track socket.id reactively ───────────────── */
   useEffect(() => {
-    const onConnect = () => setConnectedSocketId(socket.id);
+    const requestRoomState = () => {
+      socket.timeout(5000).emit("get-room-state", {}, (err, res) => {
+        if (!err && res?.success && res.state) {
+          setRoomState(res.state);
+          setChatMessages((prev) => mergeMessages(prev, res.state.messages || []));
+          return;
+        }
+
+        socket.timeout(8000).emit(
+          "join-room",
+          { code: roomCode, name: userName, accessCode },
+          (joinErr, joinRes) => {
+            if (!joinErr && joinRes?.success && joinRes.state) {
+              setRoomState(joinRes.state);
+              setChatMessages((prev) =>
+                mergeMessages(prev, joinRes.state.messages || [])
+              );
+            }
+          }
+        );
+      });
+    };
+
+    const onConnect = () => {
+      setConnectedSocketId(socket.id);
+      requestRoomState();
+    };
+
     socket.on("connect", onConnect);
     // If already connected, set immediately
-    if (socket.connected) setConnectedSocketId(socket.id);
+    if (socket.connected) {
+      setConnectedSocketId(socket.id);
+      requestRoomState();
+    }
     return () => socket.off("connect", onConnect);
-  }, []);
+  }, [accessCode, roomCode, userName]);
 
   /* ─── Refs for latest tab/chat state (avoids stale closures) ── */
   const activeTabRef = useRef(activeTab);
@@ -227,6 +266,7 @@ export default function RoomScreen({ userName, roomCode, initialRoomState, onLea
 
   const handleSkip = () => socket.emit("skip");
   const handlePrevious = () => socket.emit("previous");
+  const handleRestartQueue = () => socket.emit("restart-queue");
 
   /* ─── Play specific song from queue ─────────── */
   const handlePlaySong = (index) => {
@@ -244,7 +284,7 @@ export default function RoomScreen({ userName, roomCode, initialRoomState, onLea
   /* ─── Add song ───────────────────────────────── */
   const handleAddSong = async () => {
     const url = songUrl.trim();
-    if (!url) return;
+    if (!url || queueIsFull) return;
 
     const videoId = extractVideoId(url);
     if (!videoId) {
@@ -517,6 +557,19 @@ export default function RoomScreen({ userName, roomCode, initialRoomState, onLea
                   </span>
                 </button>
               </div>
+
+              {queueEnded && (
+                <button
+                  type="button"
+                  onClick={handleRestartQueue}
+                  className="inline-flex items-center gap-2 rounded-lg bg-surface-container-high px-4 py-2 text-xs font-bold uppercase tracking-widest text-secondary transition-colors hover:bg-surface-container-highest hover:text-primary"
+                >
+                  <span className="material-symbols-outlined text-[18px]">
+                    replay
+                  </span>
+                  Restart list
+                </button>
+              )}
             </>
           ) : (
             /* Empty state */
@@ -570,15 +623,37 @@ export default function RoomScreen({ userName, roomCode, initialRoomState, onLea
             </span>
             <button
               onClick={handleAddSong}
-              disabled={isAddingSong || !songUrl.trim()}
+              disabled={isAddingSong || !songUrl.trim() || queueIsFull}
               className="absolute right-2 top-1/2 -translate-y-1/2 gradient-button text-white text-xs font-bold px-4 py-2 rounded-lg disabled:opacity-30 transition-opacity"
             >
               {isAddingSong ? "Adding…" : "Add"}
             </button>
           </div>
+          <div className="flex items-center justify-between px-1 text-[10px] font-bold uppercase tracking-widest text-outline-variant">
+            <span>
+              {queue.length}/{maxQueueLength} songs
+            </span>
+            {queueEnded && queue.length > 0 && (
+              <button
+                type="button"
+                onClick={handleRestartQueue}
+                className="flex items-center gap-1 text-secondary hover:text-primary transition-colors"
+              >
+                <span className="material-symbols-outlined text-[15px]">
+                  replay
+                </span>
+                Restart list
+              </button>
+            )}
+          </div>
           {addSongError && (
             <p className="text-xs text-error font-semibold px-1">
               {addSongError}
+            </p>
+          )}
+          {queueIsFull && (
+            <p className="text-xs text-outline font-semibold px-1">
+              This room can hold {maxQueueLength} songs.
             </p>
           )}
 

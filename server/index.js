@@ -7,6 +7,11 @@ const cors = require("cors");
 const PORT = process.env.PORT || 3001;
 const ACCESS_CODE = process.env.ACCESS_CODE || ""; // Set this in production!
 const MAX_ROOMS = 5; // Prevent abuse on free tier
+const configuredQueueLength = Number(process.env.MAX_QUEUE_LENGTH || 100);
+const MAX_QUEUE_LENGTH =
+  Number.isFinite(configuredQueueLength) && configuredQueueLength >= 50
+    ? configuredQueueLength
+    : 100;
 const app = express();
 app.use(cors());
 const server = http.createServer(app);
@@ -71,6 +76,7 @@ function createRoom(code) {
     isPlaying: false,
     currentTime: 0,
     lastSyncAt: Date.now(),
+    queueEnded: false,
     messages: [],
   };
 }
@@ -92,6 +98,8 @@ function serializeRoomState(room) {
     isPlaying: room.isPlaying,
     currentTime: getEstimatedTime(room),
     currentSong: room.currentIndex >= 0 ? room.queue[room.currentIndex] : null,
+    queueEnded: Boolean(room.queueEnded),
+    maxQueueLength: MAX_QUEUE_LENGTH,
     messages: room.messages,
   };
 }
@@ -228,6 +236,12 @@ io.on("connection", (socket) => {
     if (!videoId || typeof videoId !== "string") {
       return callback?.({ success: false, error: "Invalid YouTube video" });
     }
+    if (room.queue.length >= MAX_QUEUE_LENGTH) {
+      return callback?.({
+        success: false,
+        error: `This room can hold up to ${MAX_QUEUE_LENGTH} songs.`,
+      });
+    }
 
     const user = room.users.find((u) => u.socketId === socket.id);
     const song = {
@@ -249,6 +263,9 @@ io.on("connection", (socket) => {
       room.isPlaying = true;
       room.currentTime = 0;
       room.lastSyncAt = Date.now();
+      room.queueEnded = false;
+    } else if (room.currentIndex < room.queue.length - 1) {
+      room.queueEnded = false;
     }
 
     broadcastRoomState(room.code);
@@ -270,10 +287,12 @@ io.on("connection", (socket) => {
         room.currentIndex = -1;
         room.isPlaying = false;
         room.currentTime = 0;
+        room.queueEnded = false;
       } else {
         room.currentIndex = Math.min(idx, room.queue.length - 1);
         room.currentTime = 0;
         room.lastSyncAt = Date.now();
+        room.queueEnded = false;
       }
     } else {
       room.queue.splice(idx, 1);
@@ -318,6 +337,7 @@ io.on("connection", (socket) => {
       room.currentTime = time;
     }
     room.lastSyncAt = Date.now();
+    room.queueEnded = false;
 
     broadcastRoomState(room.code);
   });
@@ -343,6 +363,7 @@ io.on("connection", (socket) => {
 
     room.currentTime = time;
     room.lastSyncAt = Date.now();
+    room.queueEnded = false;
 
     broadcastRoomState(room.code);
   });
@@ -357,10 +378,12 @@ io.on("connection", (socket) => {
       room.currentTime = 0;
       room.isPlaying = true;
       room.lastSyncAt = Date.now();
+      room.queueEnded = false;
     } else {
       // End of queue
       room.isPlaying = false;
       room.currentTime = 0;
+      room.queueEnded = room.queue.length > 0;
     }
 
     broadcastRoomState(room.code);
@@ -376,10 +399,12 @@ io.on("connection", (socket) => {
       room.currentTime = 0;
       room.isPlaying = true;
       room.lastSyncAt = Date.now();
+      room.queueEnded = false;
     } else {
       // Restart current song
       room.currentTime = 0;
       room.lastSyncAt = Date.now();
+      room.queueEnded = false;
     }
 
     broadcastRoomState(room.code);
@@ -395,6 +420,21 @@ io.on("connection", (socket) => {
     room.currentTime = 0;
     room.isPlaying = true;
     room.lastSyncAt = Date.now();
+    room.queueEnded = false;
+
+    broadcastRoomState(room.code);
+  });
+
+  // ── Restart queue from first song ─────────────────────────
+  socket.on("restart-queue", () => {
+    const room = findRoomBySocket(socket.id);
+    if (!room || room.queue.length === 0) return;
+
+    room.currentIndex = 0;
+    room.currentTime = 0;
+    room.isPlaying = true;
+    room.queueEnded = false;
+    room.lastSyncAt = Date.now();
 
     broadcastRoomState(room.code);
   });
@@ -409,10 +449,12 @@ io.on("connection", (socket) => {
       room.currentTime = 0;
       room.isPlaying = true;
       room.lastSyncAt = Date.now();
+      room.queueEnded = false;
     } else {
       // Queue finished
       room.isPlaying = false;
       room.currentTime = 0;
+      room.queueEnded = room.queue.length > 0;
     }
 
     broadcastRoomState(room.code);

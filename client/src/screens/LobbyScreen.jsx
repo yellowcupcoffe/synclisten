@@ -31,7 +31,7 @@ export default function LobbyScreen({ onJoined }) {
     emitWithTimeout("create-room", { name: name.trim(), accessCode }, (res) => {
       setLoading(false);
       if (res?.success) {
-        onJoined(name.trim(), res.code, res.state);
+        onJoined(name.trim(), res.code, res.state, accessCode);
       } else {
         setError(res?.error || "Failed to create session.");
       }
@@ -55,7 +55,7 @@ export default function LobbyScreen({ onJoined }) {
       (res) => {
         setLoading(false);
         if (res?.success) {
-          onJoined(name.trim(), res.code, res.state);
+          onJoined(name.trim(), res.code, res.state, accessCode);
         } else {
           setError(res?.error || "Could not join. Check the code.");
         }
