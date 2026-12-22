@@ -5,8 +5,11 @@ const cors = require("cors");
 
 // ─── Config ────────────────────────────────────────────────────
 const PORT = process.env.PORT || 3001;
-const ACCESS_CODE = process.env.ACCESS_CODE || ""; // Set this in production!
-const MAX_ROOMS = 5; // Prevent abuse on free tier
+const ACCESS_CODE = process.env.ACCESS_CODE || ""; // Optional server-level passcode
+const MAX_ROOMS = 50;
+const MAX_MESSAGES = 150;
+const EMPTY_ROOM_TTL_MS = 5 * 60 * 1000; // 5 minute grace period for reconnects
+
 const app = express();
 app.use(cors());
 const server = http.createServer(app);
@@ -16,6 +19,9 @@ const io = new Server(server, {
     origin: "*",
     methods: ["GET", "POST"],
   },
+  pingInterval: 15000,
+  pingTimeout: 30000,
+  transports: ["websocket", "polling"],
 });
 
 // ─── Room Code Generation ──────────────────────────────────────
@@ -37,61 +43,72 @@ function generateRoomCode() {
 // ─── In-Memory State ───────────────────────────────────────────
 // Map<roomCode, RoomState>
 const rooms = new Map();
-
-/**
- * @typedef {Object} QueueItem
- * @property {string} id          - unique id (timestamp-based)
- * @property {string} videoId     - YouTube video ID
- * @property {string} title       - song title
- * @property {string} thumbnail   - thumbnail URL
- * @property {string} channelName - YouTube channel name
- * @property {string} addedBy     - display name of the user who added it
- * @property {number} duration    - duration in seconds (0 if unknown)
- */
-
-/**
- * @typedef {Object} RoomState
- * @property {string}      code
- * @property {Object[]}    users         - [{ socketId, name }]
- * @property {QueueItem[]} queue
- * @property {number}      currentIndex  - index in queue of the currently playing song (-1 if none)
- * @property {boolean}     isPlaying
- * @property {number}      currentTime   - playback position in seconds
- * @property {number}      lastSyncAt    - Date.now() of the last time currentTime was updated
- */
-
-const MAX_MESSAGES = 100;
+// Map<roomCode, Timeout>
+const cleanupTimers = new Map();
 
 function createRoom(code) {
   return {
     code,
-    users: [],
+    users: [], // [{ socketId, name, clientId }]
     queue: [],
     currentIndex: -1,
     isPlaying: false,
+    hasEnded: false,
     currentTime: 0,
     lastSyncAt: Date.now(),
+    trackVersion: 0, // Increments on every explicit track load / replay
+    lastTransitionAt: 0, // Debounce double song-ended events
     messages: [],
   };
+}
+
+function clearCleanupTimer(roomCode) {
+  const existing = cleanupTimers.get(roomCode);
+  if (existing) {
+    clearTimeout(existing);
+    cleanupTimers.delete(roomCode);
+  }
+}
+
+function scheduleCleanup(roomCode) {
+  clearCleanupTimer(roomCode);
+  const timer = setTimeout(() => {
+    const r = rooms.get(roomCode);
+    if (r && r.users.length === 0) {
+      rooms.delete(roomCode);
+      cleanupTimers.delete(roomCode);
+      console.log(`✦ Room ${roomCode} cleaned up (empty)`);
+    }
+  }, EMPTY_ROOM_TTL_MS);
+  cleanupTimers.set(roomCode, timer);
 }
 
 // ─── Helper: compute estimated current time ────────────────────
 function getEstimatedTime(room) {
   if (!room.isPlaying) return room.currentTime;
   const elapsed = (Date.now() - room.lastSyncAt) / 1000;
-  return room.currentTime + elapsed;
+  return Math.max(0, room.currentTime + elapsed);
 }
 
-// ─── Helper: broadcast full room state ─────────────────────────
+// ─── Helper: serialize & broadcast room state ──────────────────
 function serializeRoomState(room) {
   return {
     code: room.code,
-    users: room.users.map((u) => ({ name: u.name, id: u.socketId })),
+    users: room.users.map((u) => ({
+      name: u.name,
+      id: u.socketId,
+      clientId: u.clientId || u.socketId,
+    })),
     queue: room.queue,
     currentIndex: room.currentIndex,
     isPlaying: room.isPlaying,
+    hasEnded: room.hasEnded,
+    trackVersion: room.trackVersion,
     currentTime: getEstimatedTime(room),
-    currentSong: room.currentIndex >= 0 ? room.queue[room.currentIndex] : null,
+    currentSong:
+      room.currentIndex >= 0 && room.currentIndex < room.queue.length
+        ? room.queue[room.currentIndex]
+        : null,
     messages: room.messages,
   };
 }
@@ -99,13 +116,29 @@ function serializeRoomState(room) {
 function broadcastRoomState(roomCode) {
   const room = rooms.get(roomCode);
   if (!room) return;
-
   io.to(roomCode).emit("room-state", serializeRoomState(room));
+}
+
+function pushSystemMessage(room, text) {
+  const msg = {
+    id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}-sys`,
+    sender: "system",
+    senderId: "system",
+    clientId: "system",
+    text,
+    timestamp: Date.now(),
+    type: "system",
+  };
+  room.messages.push(msg);
+  if (room.messages.length > MAX_MESSAGES) {
+    room.messages = room.messages.slice(-MAX_MESSAGES);
+  }
+  io.to(room.code).emit("new-message", msg);
 }
 
 // ─── Helper: find room by socket ───────────────────────────────
 function findRoomBySocket(socketId) {
-  for (const [code, room] of rooms) {
+  for (const [, room] of rooms) {
     if (room.users.some((u) => u.socketId === socketId)) {
       return room;
     }
@@ -113,26 +146,37 @@ function findRoomBySocket(socketId) {
   return null;
 }
 
+// ─── Helper: normalize access code check ───────────────────────
+function isAccessCodeValid(accessCode) {
+  if (!ACCESS_CODE) return true;
+  return String(accessCode || "").trim() === ACCESS_CODE.trim();
+}
+
 // ─── YouTube oEmbed proxy ──────────────────────────────────────
 app.get("/api/oembed", async (req, res) => {
   const { url, videoId } = req.query;
-  const youtubeUrl = url || (videoId ? `https://www.youtube.com/watch?v=${videoId}` : "");
-  if (!youtubeUrl) return res.status(400).json({ error: "Missing url parameter" });
+  const youtubeUrl =
+    url || (videoId ? `https://www.youtube.com/watch?v=${videoId}` : "");
+  if (!youtubeUrl) {
+    return res.status(400).json({ error: "Missing url parameter" });
+  }
 
   try {
-    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(youtubeUrl)}&format=json`;
+    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(
+      youtubeUrl
+    )}&format=json`;
     const response = await fetch(oembedUrl);
     if (!response.ok) throw new Error("YouTube oEmbed failed");
     const data = await response.json();
     res.json(data);
-  } catch (err) {
+  } catch {
     res.status(500).json({ error: "Failed to fetch video info" });
   }
 });
 
 // ─── Health check ──────────────────────────────────────────────
-app.get("/api/health", (req, res) => {
-  res.json({ status: "ok", rooms: rooms.size });
+app.get("/api/health", (_req, res) => {
+  res.json({ status: "ok", rooms: rooms.size, accessCodeRequired: Boolean(ACCESS_CODE) });
 });
 
 // ─── Socket.io Events ─────────────────────────────────────────
@@ -140,114 +184,179 @@ io.on("connection", (socket) => {
   console.log(`✦ Connected: ${socket.id}`);
 
   // ── Create room ───────────────────────────────────────────
-  socket.on("create-room", ({ name, accessCode }, callback) => {
-    // Validate access code
-    if (ACCESS_CODE && accessCode !== ACCESS_CODE) {
-      return callback?.({ success: false, error: "Invalid access code" });
+  socket.on("create-room", ({ name, accessCode, clientId } = {}, callback) => {
+    const safeName = String(name || "Guest").trim().slice(0, 32) || "Guest";
+    const safeClientId = String(clientId || socket.id);
+
+    if (!isAccessCodeValid(accessCode)) {
+      return callback?.({
+        success: false,
+        error: "Invalid private passcode. Ask the host for the passcode.",
+      });
     }
-    // Rate limit rooms
     if (rooms.size >= MAX_ROOMS) {
-      return callback?.({ success: false, error: "Server is full. Try again later." });
+      return callback?.({
+        success: false,
+        error: "Server is busy right now. Please try again in a moment.",
+      });
     }
 
     let code;
-    // Ensure unique code
     do {
       code = generateRoomCode();
     } while (rooms.has(code));
 
     const room = createRoom(code);
-    room.users.push({ socketId: socket.id, name: name || "Guest" });
+    room.users.push({ socketId: socket.id, name: safeName, clientId: safeClientId });
     rooms.set(code, room);
 
     socket.join(code);
-    console.log(`✦ Room ${code} created by "${name}" (${socket.id})`);
+    console.log(`✦ Room ${code} created by "${safeName}" (${socket.id})`);
 
+    const state = serializeRoomState(room);
     if (typeof callback === "function") {
-      callback({ success: true, code, state: serializeRoomState(room) });
+      callback({ success: true, code, state });
     }
-
     broadcastRoomState(code);
   });
 
   // ── Join room ─────────────────────────────────────────────
-  socket.on("join-room", ({ code, name, accessCode }, callback) => {
-    // Validate access code
-    if (ACCESS_CODE && accessCode !== ACCESS_CODE) {
-      return callback?.({ success: false, error: "Invalid access code" });
+  socket.on("join-room", ({ code, name, accessCode, clientId } = {}, callback) => {
+    const safeName = String(name || "Guest").trim().slice(0, 32) || "Guest";
+    const safeClientId = String(clientId || socket.id);
+
+    if (!isAccessCodeValid(accessCode)) {
+      return callback?.({
+        success: false,
+        error: "Invalid private passcode. Ask the host for the passcode.",
+      });
     }
-    const roomCode = code?.toUpperCase?.();
+
+    const roomCode = String(code || "").trim().toUpperCase();
     const room = rooms.get(roomCode);
 
     if (!room) {
-      return callback?.({ success: false, error: "Room not found" });
+      return callback?.({
+        success: false,
+        error: `Room "${roomCode}" wasn't found. Double-check the code or start a new room.`,
+      });
     }
+
+    clearCleanupTimer(roomCode);
+
+    // Allow replacing same clientId if they refreshed / reconnected
+    const existingByClient = room.users.find((u) => u.clientId === safeClientId);
+    if (existingByClient) {
+      existingByClient.socketId = socket.id;
+      existingByClient.name = safeName;
+      socket.join(roomCode);
+      const state = serializeRoomState(room);
+      callback?.({ success: true, code: roomCode, state });
+      broadcastRoomState(roomCode);
+      return;
+    }
+
     if (room.users.length >= 2) {
-      return callback?.({ success: false, error: "Room is full" });
-    }
-    // Prevent duplicate join
-    if (room.users.some((u) => u.socketId === socket.id)) {
-      return callback?.({ success: false, error: "Already in room" });
+      return callback?.({
+        success: false,
+        error: "This room already has two listeners.",
+      });
     }
 
-    room.users.push({ socketId: socket.id, name: name || "Guest" });
+    room.users.push({ socketId: socket.id, name: safeName, clientId: safeClientId });
     socket.join(roomCode);
-    console.log(`✦ "${name}" joined room ${roomCode} (${socket.id})`);
+    console.log(`✦ "${safeName}" joined room ${roomCode} (${socket.id})`);
 
+    const state = serializeRoomState(room);
     if (typeof callback === "function") {
-      callback({ success: true, code: roomCode, state: serializeRoomState(room) });
+      callback({ success: true, code: roomCode, state });
     }
 
-    io.to(roomCode).emit("user-joined", { name: name || "Guest", id: socket.id });
-
-    // System message for chat
-    const joinMsg = {
-      id: `msg-${Date.now()}-sys`,
-      sender: "system",
-      senderId: "system",
-      text: `${name || "Guest"} joined the session ✦`,
-      timestamp: Date.now(),
-      type: "system",
-    };
-    room.messages.push(joinMsg);
-    io.to(roomCode).emit("new-message", joinMsg);
-
+    io.to(roomCode).emit("user-joined", {
+      name: safeName,
+      id: socket.id,
+      clientId: safeClientId,
+    });
+    pushSystemMessage(room, `${safeName} joined the room`);
     broadcastRoomState(roomCode);
   });
 
-  // ── Add song to queue ─────────────────────────────────────
+  // ── Rejoin room (after reconnect / ping timeout) ──────────
+  socket.on("rejoin-room", ({ code, name, clientId } = {}, callback) => {
+    const roomCode = String(code || "").trim().toUpperCase();
+    const safeName = String(name || "Guest").trim().slice(0, 32) || "Guest";
+    const safeClientId = String(clientId || socket.id);
+
+    const room = rooms.get(roomCode);
+    if (!room) {
+      return callback?.({ success: false, error: "Room expired" });
+    }
+
+    clearCleanupTimer(roomCode);
+
+    const existing = room.users.find(
+      (u) => u.clientId === safeClientId || u.socketId === socket.id
+    );
+
+    if (existing) {
+      existing.socketId = socket.id;
+      existing.name = safeName;
+    } else if (room.users.length < 2) {
+      room.users.push({ socketId: socket.id, name: safeName, clientId: safeClientId });
+    } else {
+      return callback?.({ success: false, error: "Room is full" });
+    }
+
+    socket.join(roomCode);
+    const state = serializeRoomState(room);
+    callback?.({ success: true, code: roomCode, state });
+    broadcastRoomState(roomCode);
+  });
+
+  // ── Get room state ────────────────────────────────────────
   socket.on("get-room-state", (_payload, callback) => {
     const room = findRoomBySocket(socket.id);
     if (!room) return callback?.({ success: false, error: "Not in a room" });
     callback?.({ success: true, state: serializeRoomState(room) });
   });
 
-  socket.on("add-song", ({ videoId, title, thumbnail, channelName, duration }, callback) => {
+  // ── Add song to queue ─────────────────────────────────────
+  socket.on("add-song", ({ videoId, title, thumbnail, channelName, duration } = {}, callback) => {
     const room = findRoomBySocket(socket.id);
-    if (!room) return callback?.({ success: false, error: "Not in a room" });
+    if (!room) return callback?.({ success: false, error: "Not connected to a room. Reconnecting…" });
     if (!videoId || typeof videoId !== "string") {
-      return callback?.({ success: false, error: "Invalid YouTube video" });
+      return callback?.({ success: false, error: "Invalid YouTube link" });
     }
 
     const user = room.users.find((u) => u.socketId === socket.id);
     const song = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       videoId,
-      title: title?.trim() || "Untitled Song",
+      title: String(title || "Untitled Song").trim() || "Untitled Song",
       thumbnail: thumbnail || "",
       channelName: channelName || "",
       addedBy: user?.name || "Guest",
+      addedByClientId: user?.clientId || socket.id,
       duration: duration || 0,
     };
 
     room.queue.push(song);
     console.log(`✦ Song added to ${room.code}: "${song.title}" by ${song.addedBy}`);
 
-    // Auto-start playing if this is the first song and nothing is playing
-    if (room.queue.length === 1 && room.currentIndex === -1) {
+    // Auto-start if nothing is selected, OR if previous song had already finished at the end of queue
+    if (room.currentIndex === -1) {
       room.currentIndex = 0;
       room.isPlaying = true;
+      room.hasEnded = false;
       room.currentTime = 0;
+      room.trackVersion++;
+      room.lastSyncAt = Date.now();
+    } else if (room.hasEnded && room.currentIndex === room.queue.length - 2 && !room.isPlaying) {
+      room.currentIndex = room.queue.length - 1;
+      room.isPlaying = true;
+      room.hasEnded = false;
+      room.currentTime = 0;
+      room.trackVersion++;
       room.lastSyncAt = Date.now();
     }
 
@@ -256,28 +365,29 @@ io.on("connection", (socket) => {
   });
 
   // ── Remove song from queue ────────────────────────────────
-  socket.on("remove-song", ({ songId }) => {
+  socket.on("remove-song", ({ songId } = {}) => {
     const room = findRoomBySocket(socket.id);
     if (!room) return;
 
     const idx = room.queue.findIndex((s) => s.id === songId);
     if (idx === -1) return;
 
-    // If removing the currently playing song, stop and advance
     if (idx === room.currentIndex) {
       room.queue.splice(idx, 1);
       if (room.queue.length === 0) {
         room.currentIndex = -1;
         room.isPlaying = false;
+        room.hasEnded = false;
         room.currentTime = 0;
       } else {
         room.currentIndex = Math.min(idx, room.queue.length - 1);
         room.currentTime = 0;
+        room.hasEnded = false;
+        room.trackVersion++;
         room.lastSyncAt = Date.now();
       }
     } else {
       room.queue.splice(idx, 1);
-      // Adjust currentIndex if needed
       if (idx < room.currentIndex) {
         room.currentIndex--;
       }
@@ -287,16 +397,16 @@ io.on("connection", (socket) => {
   });
 
   // ── Reorder queue ─────────────────────────────────────────
-  socket.on("reorder-queue", ({ fromIndex, toIndex }) => {
+  socket.on("reorder-queue", ({ fromIndex, toIndex } = {}) => {
     const room = findRoomBySocket(socket.id);
     if (!room) return;
     if (fromIndex < 0 || fromIndex >= room.queue.length) return;
     if (toIndex < 0 || toIndex >= room.queue.length) return;
+    if (fromIndex === toIndex) return;
 
     const [moved] = room.queue.splice(fromIndex, 1);
     room.queue.splice(toIndex, 0, moved);
 
-    // Adjust currentIndex to track the same song
     if (room.currentIndex === fromIndex) {
       room.currentIndex = toIndex;
     } else if (fromIndex < room.currentIndex && toIndex >= room.currentIndex) {
@@ -309,58 +419,71 @@ io.on("connection", (socket) => {
   });
 
   // ── Play ──────────────────────────────────────────────────
-  socket.on("play", ({ time }) => {
+  socket.on("play", ({ time } = {}) => {
     const room = findRoomBySocket(socket.id);
-    if (!room) return;
+    if (!room || room.currentIndex < 0) return;
+
+    if (room.hasEnded) {
+      room.currentTime = 0;
+      room.hasEnded = false;
+      room.trackVersion++;
+    } else if (typeof time === "number" && !isNaN(time)) {
+      room.currentTime = Math.max(0, time);
+    }
 
     room.isPlaying = true;
-    if (typeof time === "number") {
-      room.currentTime = time;
-    }
     room.lastSyncAt = Date.now();
-
     broadcastRoomState(room.code);
   });
 
   // ── Pause ─────────────────────────────────────────────────
-  socket.on("pause", ({ time }) => {
+  socket.on("pause", ({ time } = {}) => {
     const room = findRoomBySocket(socket.id);
     if (!room) return;
 
     room.isPlaying = false;
-    if (typeof time === "number") {
-      room.currentTime = time;
+    if (typeof time === "number" && !isNaN(time)) {
+      room.currentTime = Math.max(0, time);
+    } else {
+      room.currentTime = getEstimatedTime(room);
     }
     room.lastSyncAt = Date.now();
-
     broadcastRoomState(room.code);
   });
 
   // ── Seek ──────────────────────────────────────────────────
-  socket.on("seek", ({ time }) => {
+  socket.on("seek", ({ time } = {}) => {
     const room = findRoomBySocket(socket.id);
-    if (!room) return;
+    if (!room || typeof time !== "number" || isNaN(time)) return;
 
-    room.currentTime = time;
+    room.currentTime = Math.max(0, time);
+    room.hasEnded = false;
     room.lastSyncAt = Date.now();
-
     broadcastRoomState(room.code);
   });
 
   // ── Skip (next) ───────────────────────────────────────────
   socket.on("skip", () => {
     const room = findRoomBySocket(socket.id);
-    if (!room) return;
+    if (!room || room.queue.length === 0) return;
 
     if (room.currentIndex < room.queue.length - 1) {
       room.currentIndex++;
       room.currentTime = 0;
       room.isPlaying = true;
+      room.hasEnded = false;
+      room.trackVersion++;
       room.lastSyncAt = Date.now();
+      room.lastTransitionAt = Date.now();
     } else {
-      // End of queue
-      room.isPlaying = false;
+      // Loop back to first track if user manually hits Next on last song
+      room.currentIndex = 0;
       room.currentTime = 0;
+      room.isPlaying = true;
+      room.hasEnded = false;
+      room.trackVersion++;
+      room.lastSyncAt = Date.now();
+      room.lastTransitionAt = Date.now();
     }
 
     broadcastRoomState(room.code);
@@ -369,67 +492,98 @@ io.on("connection", (socket) => {
   // ── Previous ──────────────────────────────────────────────
   socket.on("previous", () => {
     const room = findRoomBySocket(socket.id);
-    if (!room) return;
+    if (!room || room.queue.length === 0) return;
 
-    if (room.currentIndex > 0) {
+    const est = getEstimatedTime(room);
+    if (room.currentIndex > 0 && est <= 3) {
       room.currentIndex--;
-      room.currentTime = 0;
-      room.isPlaying = true;
-      room.lastSyncAt = Date.now();
-    } else {
-      // Restart current song
-      room.currentTime = 0;
-      room.lastSyncAt = Date.now();
     }
 
+    room.currentTime = 0;
+    room.isPlaying = true;
+    room.hasEnded = false;
+    room.trackVersion++;
+    room.lastSyncAt = Date.now();
+    room.lastTransitionAt = Date.now();
     broadcastRoomState(room.code);
   });
 
-  // ── Play specific song (click-to-play from queue) ─────────
-  socket.on("play-song", ({ index }) => {
+  // ── Play specific song (click-to-play / replay from queue) ─
+  socket.on("play-song", ({ index } = {}) => {
     const room = findRoomBySocket(socket.id);
     if (!room) return;
     if (typeof index !== "number" || index < 0 || index >= room.queue.length) return;
 
+    // Clicking the currently playing song restarts if ended or paused, otherwise replays from start
     room.currentIndex = index;
     room.currentTime = 0;
     room.isPlaying = true;
+    room.hasEnded = false;
+    room.trackVersion++;
     room.lastSyncAt = Date.now();
+    room.lastTransitionAt = Date.now();
 
     broadcastRoomState(room.code);
   });
 
-  // ── Song ended (auto-advance) ─────────────────────────────
-  socket.on("song-ended", () => {
+  // ── Song ended (auto-advance with duplicate guard) ────────
+  socket.on("song-ended", ({ songId, trackVersion } = {}) => {
     const room = findRoomBySocket(socket.id);
-    if (!room) return;
+    if (!room || room.currentIndex < 0) return;
+
+    const current = room.queue[room.currentIndex];
+    if (!current) return;
+
+    // Guard against both clients firing song-ended for the same song
+    if (songId && current.id !== songId) return;
+    if (typeof trackVersion === "number" && trackVersion !== room.trackVersion) return;
+    if (Date.now() - room.lastTransitionAt < 1500) return;
+
+    room.lastTransitionAt = Date.now();
 
     if (room.currentIndex < room.queue.length - 1) {
       room.currentIndex++;
       room.currentTime = 0;
       room.isPlaying = true;
+      room.hasEnded = false;
+      room.trackVersion++;
       room.lastSyncAt = Date.now();
     } else {
-      // Queue finished
+      // Queue finished — mark as ended so user can tap to replay cleanly
       room.isPlaying = false;
+      room.hasEnded = true;
       room.currentTime = 0;
+      room.lastSyncAt = Date.now();
     }
 
     broadcastRoomState(room.code);
   });
 
-  // ── Sync heartbeat (client reports its time periodically) ─
-  socket.on("sync-heartbeat", ({ time }) => {
-    // Clients can send their current time for drift detection
-    // Server doesn't act on this in MVP but could be used for
-    // more sophisticated sync in the future
+  // ── Live Reactions ────────────────────────────────────────
+  const ALLOWED_REACTIONS = new Set(["heart", "flame", "sparkles", "music"]);
+  socket.on("send-reaction", ({ type } = {}) => {
+    const room = findRoomBySocket(socket.id);
+    if (!room || !ALLOWED_REACTIONS.has(type)) return;
+    const user = room.users.find((u) => u.socketId === socket.id);
+    io.to(room.code).emit("reaction", {
+      id: `rx-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      type,
+      sender: user?.name || "Guest",
+      senderClientId: user?.clientId || socket.id,
+    });
   });
 
   // ── Chat: send message ────────────────────────────────────
-  socket.on("send-message", ({ text }, callback) => {
+  socket.on("send-message", ({ text } = {}, callback) => {
     const room = findRoomBySocket(socket.id);
-    if (!room) return callback?.({ success: false, error: "Not in a room" });
-    if (!text || typeof text !== "string" || !text.trim()) {
+    if (!room) {
+      return callback?.({
+        success: false,
+        error: "Reconnecting to your room… try again in a second.",
+      });
+    }
+    const trimmed = typeof text === "string" ? text.trim() : "";
+    if (!trimmed) {
       return callback?.({ success: false, error: "Message is empty" });
     }
 
@@ -438,13 +592,13 @@ io.on("connection", (socket) => {
       id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       sender: user?.name || "Guest",
       senderId: socket.id,
-      text: text.trim().slice(0, 500), // cap at 500 chars
+      clientId: user?.clientId || socket.id,
+      text: trimmed.slice(0, 500),
       timestamp: Date.now(),
       type: "user",
     };
 
     room.messages.push(message);
-    // Cap messages to prevent memory bloat
     if (room.messages.length > MAX_MESSAGES) {
       room.messages = room.messages.slice(-MAX_MESSAGES);
     }
@@ -454,8 +608,8 @@ io.on("connection", (socket) => {
   });
 
   // ── Disconnect ────────────────────────────────────────────
-  socket.on("disconnect", () => {
-    console.log(`✦ Disconnected: ${socket.id}`);
+  socket.on("disconnect", (reason) => {
+    console.log(`✦ Disconnected: ${socket.id} (${reason})`);
 
     const room = findRoomBySocket(socket.id);
     if (!room) return;
@@ -468,29 +622,11 @@ io.on("connection", (socket) => {
       id: socket.id,
     });
 
-    // System message for chat
-    const leaveMsg = {
-      id: `msg-${Date.now()}-sys`,
-      sender: "system",
-      senderId: "system",
-      text: `${user?.name || "Guest"} left the session`,
-      timestamp: Date.now(),
-      type: "system",
-    };
-    room.messages.push(leaveMsg);
-    io.to(room.code).emit("new-message", leaveMsg);
+    pushSystemMessage(room, `${user?.name || "Guest"} left the room`);
 
-    // If room is empty, clean up after a delay (give time to reconnect)
     if (room.users.length === 0) {
-      setTimeout(() => {
-        const r = rooms.get(room.code);
-        if (r && r.users.length === 0) {
-          rooms.delete(room.code);
-          console.log(`✦ Room ${room.code} cleaned up (empty)`);
-        }
-      }, 60000); // 1 minute grace period
+      scheduleCleanup(room.code);
     } else {
-      // Pause playback when partner leaves
       if (room.isPlaying) {
         room.isPlaying = false;
         room.currentTime = getEstimatedTime(room);
@@ -504,5 +640,5 @@ io.on("connection", (socket) => {
 // ─── Start Server ──────────────────────────────────────────────
 server.listen(PORT, () => {
   console.log(`\n  ✦ SyncListen server running on http://localhost:${PORT}`);
-  console.log(`  ✦ Access code: ${ACCESS_CODE ? "ENABLED" : "DISABLED (open access)"}\n`);
+  console.log(`  ✦ Private passcode: ${ACCESS_CODE ? "ENABLED" : "DISABLED (open access)"}\n`);
 });

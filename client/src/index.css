@@ -1,151 +1,98 @@
-/* ─── Base ─────────────────────────────────────── */
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
-  margin: 0;
-  padding: 0;
+@import "tailwindcss";
+
+@theme {
+  /* Warm obsidian listening-bar palette */
+  --color-bg: #0d0c0e;
+  --color-surface: #141215;
+  --color-surface-raised: #1c191d;
+  --color-surface-overlay: #242026;
+  --color-border-subtle: rgba(245, 240, 234, 0.08);
+  --color-border-strong: rgba(245, 240, 234, 0.14);
+
+  /* Typography colors */
+  --color-ink: #f5f0ea;
+  --color-ink-muted: #a69d95;
+  --color-ink-dim: #6f6761;
+
+  /* Restrained romantic accents */
+  --color-accent: #e86a5a;
+  --color-accent-soft: #f29e74;
+  --color-accent-glow: rgba(232, 106, 90, 0.22);
+  --color-sage: #6ec292;
+  --color-danger: #f07d75;
+
+  /* Font families */
+  --font-display: "Instrument Serif", Georgia, serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
 }
 
-body {
-  background-color: #06080f;
-  font-family: "Inter", system-ui, sans-serif;
-  color: #e1e2ed;
-  min-height: 100dvh;
-  overflow-x: hidden;
-  -webkit-font-smoothing: antialiased;
+@layer base {
+  html,
+  body {
+    background-color: var(--color-bg);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    min-height: 100dvh;
+    overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  ::selection {
+    background-color: rgba(232, 106, 90, 0.3);
+    color: #f5f0ea;
+  }
 }
 
-/* ─── Material Symbols ─────────────────────────── */
-.material-symbols-outlined {
-  font-variation-settings: "FILL" 0, "wght" 400, "GRAD" 0, "opsz" 24;
-  display: inline-block;
-  vertical-align: middle;
-  user-select: none;
+/* Subtle organic grain overlay for tactile warmth */
+.grain-overlay {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 60;
+  opacity: 0.03;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
 }
 
-/* ─── Custom Utilities ─────────────────────────── */
-.bg-radial-celestial {
-  background: radial-gradient(
-    circle at center,
-    #1a1025 0%,
-    #06080f 70%
-  );
-}
-
-.gradient-text {
-  background: linear-gradient(135deg, #ffb0cc, #e1b6ff);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-}
-
-.gradient-button {
-  background: linear-gradient(135deg, #e91e8c, #b24bff);
-}
-
-.celestial-glow {
-  box-shadow: 0 10px 40px rgba(233, 30, 140, 0.25);
-}
-
-.orb {
-  position: absolute;
-  border-radius: 50%;
-  filter: blur(80px);
-  opacity: 0.15;
-  z-index: 0;
-}
-
-.orb-pulse {
-  background: radial-gradient(
-    circle,
-    rgba(132, 0, 209, 0.15) 0%,
-    rgba(6, 8, 15, 0) 70%
-  );
-}
-
-.mesh-gradient {
-  background: radial-gradient(at 0% 0%, #ff46a0 0px, transparent 50%),
-    radial-gradient(at 100% 100%, #8400d1 0px, transparent 50%),
-    radial-gradient(at 100% 0%, #2ea620 0px, transparent 50%);
-  filter: blur(40px);
-}
-
-/* ─── YouTube Player (hidden) ──────────────────── */
+/* Hidden YouTube iFrame wrapper */
 .yt-player-wrapper {
   position: fixed;
   bottom: -9999px;
   left: -9999px;
-  width: 1px;
-  height: 1px;
-  opacity: 0;
+  width: 200px;
+  height: 200px;
+  opacity: 0.001;
   pointer-events: none;
   overflow: hidden;
 }
 
-/* ─── Visualizer Bars ──────────────────────────── */
-@keyframes bar-pulse {
-  0%,
-  100% {
-    transform: scaleY(0.2);
-  }
-  50% {
-    transform: scaleY(1);
-  }
+/* Tactile vinyl record grooves */
+.vinyl-disc {
+  background:
+    radial-gradient(circle at center, #0d0c0e 0%, #0d0c0e 16%, transparent 16.5%),
+    repeating-radial-gradient(
+      circle at center,
+      rgba(255, 255, 255, 0.035) 0px,
+      rgba(255, 255, 255, 0.035) 1px,
+      transparent 1px,
+      transparent 5px
+    ),
+    conic-gradient(
+      from 40deg,
+      #1a181b 0deg,
+      #272328 55deg,
+      #141215 115deg,
+      #2a252b 190deg,
+      #161417 265deg,
+      #1a181b 360deg
+    );
+  box-shadow:
+    0 24px 60px rgba(0, 0, 0, 0.65),
+    inset 0 0 0 1px rgba(245, 240, 234, 0.07);
 }
 
-.viz-bar {
-  width: 3px;
-  height: 100%;
-  border-radius: 2px;
-  background: linear-gradient(to top, #ff46a0, #e1b6ff);
-  transform-origin: bottom;
-  animation: bar-pulse 0.6s ease-in-out infinite;
-}
-
-.viz-bar:nth-child(2n) {
-  animation-duration: 0.8s;
-}
-.viz-bar:nth-child(3n) {
-  animation-duration: 0.5s;
-}
-.viz-bar:nth-child(5n) {
-  animation-duration: 0.7s;
-}
-.viz-bar:nth-child(7n) {
-  animation-duration: 0.9s;
-}
-
-.viz-bar.paused {
-  animation-play-state: paused;
-}
-
-/* ─── Seek Bar ─────────────────────────────────── */
-.seek-container {
-  cursor: pointer;
-  position: relative;
-}
-
-.seek-container:hover .seek-thumb {
-  opacity: 1;
-  transform: translateY(-50%) scale(1);
-}
-
-.seek-thumb {
-  position: absolute;
-  right: -6px;
-  top: 50%;
-  transform: translateY(-50%) scale(0.5);
-  width: 12px;
-  height: 12px;
-  background: white;
-  border-radius: 50%;
-  box-shadow: 0 0 10px rgba(255, 255, 255, 0.8);
-  opacity: 0;
-  transition: opacity 0.2s, transform 0.2s;
-}
-
-/* ─── Rotating Album Art ───────────────────────── */
-@keyframes spin-slow {
+@keyframes vinyl-spin {
   from {
     transform: rotate(0deg);
   }
@@ -154,150 +101,67 @@ body {
   }
 }
 
-.album-spin {
-  animation: spin-slow 20s linear infinite;
+.vinyl-spinning {
+  animation: vinyl-spin 18s linear infinite;
 }
 
-.album-spin.paused {
+.vinyl-paused {
   animation-play-state: paused;
 }
 
-/* ─── Queue Item Animations ────────────────────── */
-@keyframes slide-in {
-  from {
-    opacity: 0;
-    transform: translateY(-10px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-.queue-item-enter {
-  animation: slide-in 0.3s ease-out;
-}
-
-/* ─── Sync Pulse ───────────────────────────────── */
-@keyframes sync-pulse {
+/* Subtle EQ bars */
+@keyframes eq-bounce {
   0%,
   100% {
-    opacity: 0.6;
+    transform: scaleY(0.25);
   }
   50% {
-    opacity: 1;
+    transform: scaleY(1);
   }
 }
 
-.sync-dot {
-  animation: sync-pulse 2s ease-in-out infinite;
+.eq-bar {
+  width: 2.5px;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--color-accent);
+  transform-origin: bottom;
+  animation: eq-bounce 0.75s ease-in-out infinite;
 }
 
-/* ─── Scrollbar ────────────────────────────────── */
-::-webkit-scrollbar {
-  width: 4px;
+.eq-bar:nth-child(2n) {
+  animation-duration: 0.95s;
 }
-::-webkit-scrollbar-track {
-  background: transparent;
+.eq-bar:nth-child(3n) {
+  animation-duration: 0.6s;
 }
-::-webkit-scrollbar-thumb {
-  background: #32343d;
-  border-radius: 4px;
-}
-
-/* ─── Chat Panel ───────────────────────────────── */
-.chat-panel {
-  background: rgba(17, 19, 27, 0.6);
-  backdrop-filter: blur(24px);
-  -webkit-backdrop-filter: blur(24px);
+.eq-bar.paused {
+  animation-play-state: paused;
+  transform: scaleY(0.28);
 }
 
-.chat-scroll {
-  scrollbar-width: thin;
-  scrollbar-color: #32343d transparent;
+/* Floating reaction animation */
+@keyframes float-up {
+  0% {
+    opacity: 0;
+    transform: translateY(16px) scale(0.7);
+  }
+  15% {
+    opacity: 1;
+    transform: translateY(0px) scale(1.1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-180px) scale(1.25) rotate(8deg);
+  }
 }
 
-/* ─── Chat Messages ────────────────────────────── */
-.chat-msg-system {
-  display: flex;
-  justify-content: center;
-  padding: 4px 0;
+.reaction-float {
+  animation: float-up 2.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
-.chat-msg-row {
-  display: flex;
-  align-items: flex-end;
-  gap: 8px;
-  animation: chat-msg-in 0.25s ease-out;
-}
-
-.chat-msg-self {
-  flex-direction: row-reverse;
-}
-
-.chat-msg-other {
-  flex-direction: row;
-}
-
-.chat-avatar {
-  width: 28px;
-  height: 28px;
-  min-width: 28px;
-  border-radius: 50%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 11px;
-  font-weight: 700;
-  color: white;
-  flex-shrink: 0;
-}
-
-.chat-bubble {
-  max-width: 75%;
-  padding: 10px 14px;
-  border-radius: 18px;
-  position: relative;
-}
-
-.chat-bubble-self {
-  background: linear-gradient(135deg, rgba(233, 30, 140, 0.25), rgba(178, 75, 255, 0.25));
-  border: 1px solid rgba(233, 30, 140, 0.15);
-  border-bottom-right-radius: 6px;
-}
-
-.chat-bubble-other {
-  background: rgba(39, 42, 50, 0.8);
-  border: 1px solid rgba(255, 255, 255, 0.05);
-  border-bottom-left-radius: 6px;
-}
-
-.chat-sender {
-  display: block;
-  font-size: 10px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  margin-bottom: 3px;
-}
-
-.chat-text {
-  font-size: 13px;
-  line-height: 1.45;
-  word-break: break-word;
-  color: #e1e2ed;
-}
-
-.chat-time {
-  display: block;
-  font-size: 9px;
-  color: rgba(168, 136, 146, 0.6);
-  margin-top: 4px;
-  text-align: right;
-  font-weight: 600;
-}
-
-@keyframes chat-msg-in {
+/* Soft fade/slide entry */
+@keyframes enter-soft {
   from {
     opacity: 0;
     transform: translateY(8px);
@@ -308,80 +172,37 @@ body {
   }
 }
 
-/* ─── Chat Side Panel (Desktop) ────────────────── */
-.chat-side-panel {
-  position: fixed;
-  right: 0;
-  top: 0;
-  bottom: 0;
-  width: 360px;
-  z-index: 40;
-  border-left: 1px solid rgba(255, 255, 255, 0.05);
-  animation: chat-slide-in 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+.animate-enter {
+  animation: enter-soft 0.3s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-@keyframes chat-slide-in {
-  from {
-    transform: translateX(100%);
-    opacity: 0;
-  }
-  to {
-    transform: translateX(0);
-    opacity: 1;
-  }
+/* Custom thin scrollbars */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
 }
-
-/* ─── Unread Badge ─────────────────────────────── */
-.chat-unread-badge {
-  position: absolute;
-  top: -4px;
-  right: -4px;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 4px;
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(245, 240, 234, 0.12);
   border-radius: 999px;
-  background: linear-gradient(135deg, #e91e8c, #b24bff);
-  color: white;
-  font-size: 9px;
-  font-weight: 800;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  animation: badge-pop 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
-  box-shadow: 0 2px 8px rgba(233, 30, 140, 0.4);
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(245, 240, 234, 0.22);
 }
 
-@keyframes badge-pop {
-  from {
-    transform: scale(0);
-  }
-  to {
-    transform: scale(1);
-  }
-}
-
-/* ─── Chat Toggle Button ──────────────────────── */
-.chat-toggle-btn {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-  background: rgba(39, 42, 50, 0.8);
-  border: 1px solid rgba(255, 255, 255, 0.05);
-  color: #e1b6ff;
+/* Seek range styling */
+.seek-track {
   cursor: pointer;
-  transition: all 0.2s;
 }
-
-.chat-toggle-btn:hover {
-  background: rgba(50, 52, 61, 0.9);
-  transform: scale(1.05);
+.seek-track:hover .seek-knob,
+.seek-track:active .seek-knob {
+  transform: translate(-50%, -50%) scale(1);
+  opacity: 1;
 }
-
-.chat-toggle-btn.active {
-  background: linear-gradient(135deg, rgba(233, 30, 140, 0.2), rgba(178, 75, 255, 0.2));
-  border-color: rgba(225, 182, 255, 0.2);
+.seek-knob {
+  transform: translate(-50%, -50%) scale(0.4);
+  opacity: 0;
+  transition: transform 0.15s ease, opacity 0.15s ease;
 }

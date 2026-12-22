@@ -2,29 +2,35 @@ import { useEffect, useRef, useImperativeHandle, forwardRef, useState } from "re
 
 /**
  * Hidden YouTube iFrame player.
- * Exposes imperative methods: loadVideo, play, pause, seekTo, getCurrentTime, getDuration.
- * Fires onEnded callback when a video finishes playing.
- * Fires onStateChange callback with YT state codes so parent can track buffering→playing transitions.
+ * Passes `origin: window.location.origin` to prevent postMessage origin mismatch errors.
+ * Keeps latest callbacks in refs so stale closures never occur.
  */
-const Player = forwardRef(function Player({ onEnded, onReady, onTimeUpdate, onStateChange }, ref) {
+const Player = forwardRef(function Player(
+  { onEnded, onReady, onTimeUpdate, onStateChange, onError },
+  ref
+) {
   const containerRef = useRef(null);
   const playerRef = useRef(null);
   const [ready, setReady] = useState(false);
   const intervalRef = useRef(null);
 
-  // Load YouTube iFrame API and create player
+  const callbacksRef = useRef({ onEnded, onReady, onTimeUpdate, onStateChange, onError });
+  callbacksRef.current = { onEnded, onReady, onTimeUpdate, onStateChange, onError };
+
   useEffect(() => {
     let mounted = true;
 
     const createPlayer = () => {
-      if (!containerRef.current || !mounted) return;
+      if (!containerRef.current || !mounted || playerRef.current) return;
 
       playerRef.current = new window.YT.Player(containerRef.current, {
-        height: "1",
-        width: "1",
+        height: "200",
+        width: "200",
         playerVars: {
           autoplay: 0,
           controls: 0,
+          enablejsapi: 1,
+          origin: window.location.origin,
           modestbranding: 1,
           rel: 0,
           disablekb: 1,
@@ -34,23 +40,22 @@ const Player = forwardRef(function Player({ onEnded, onReady, onTimeUpdate, onSt
         },
         events: {
           onReady: () => {
-            if (mounted) {
-              setReady(true);
-              onReady?.();
-            }
+            if (!mounted) return;
+            setReady(true);
+            callbacksRef.current.onReady?.();
           },
           onStateChange: (e) => {
-            // Notify parent of all state changes
-            onStateChange?.(e.data);
-            // 0 = ENDED
+            if (!mounted) return;
+            callbacksRef.current.onStateChange?.(e.data);
             if (e.data === 0) {
-              onEnded?.();
+              callbacksRef.current.onEnded?.();
             }
           },
           onError: (e) => {
-            console.error("YT Player error:", e.data);
-            // Notify parent so it can clear the loading lock
-            onStateChange?.(-1);
+            if (!mounted) return;
+            console.warn("YT Player error code:", e.data);
+            callbacksRef.current.onError?.(e.data);
+            callbacksRef.current.onStateChange?.(-1);
           },
         },
       });
@@ -59,7 +64,6 @@ const Player = forwardRef(function Player({ onEnded, onReady, onTimeUpdate, onSt
     if (window.YT?.Player) {
       createPlayer();
     } else {
-      // Load the API script
       const existingScript = document.querySelector(
         'script[src*="youtube.com/iframe_api"]'
       );
@@ -70,7 +74,6 @@ const Player = forwardRef(function Player({ onEnded, onReady, onTimeUpdate, onSt
         document.head.appendChild(tag);
       }
 
-      // Set up the global callback
       const prevCallback = window.onYouTubeIframeAPIReady;
       window.onYouTubeIframeAPIReady = () => {
         prevCallback?.();
@@ -83,38 +86,40 @@ const Player = forwardRef(function Player({ onEnded, onReady, onTimeUpdate, onSt
       if (intervalRef.current) clearInterval(intervalRef.current);
       try {
         playerRef.current?.destroy();
-      } catch (e) {
+        playerRef.current = null;
+      } catch {
         /* ignore */
       }
     };
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  }, []);
 
-  // Time update polling
+  // Poll current time / duration smoothly
   useEffect(() => {
     if (!ready) return;
 
     intervalRef.current = setInterval(() => {
-      if (playerRef.current?.getCurrentTime) {
-        const time = playerRef.current.getCurrentTime();
-        const duration = playerRef.current.getDuration();
-        onTimeUpdate?.(time, duration);
+      const p = playerRef.current;
+      if (p?.getCurrentTime && typeof p.getDuration === "function") {
+        const time = p.getCurrentTime() || 0;
+        const duration = p.getDuration() || 0;
+        callbacksRef.current.onTimeUpdate?.(time, duration);
       }
-    }, 500);
+    }, 350);
 
     return () => {
       if (intervalRef.current) clearInterval(intervalRef.current);
     };
-  }, [ready]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ready]);
 
-  // Expose imperative API
   useImperativeHandle(
     ref,
     () => ({
+      isReady: () => ready,
       loadVideo: (videoId, startTime = 0) => {
         if (playerRef.current?.loadVideoById) {
           playerRef.current.loadVideoById({
             videoId,
-            startSeconds: startTime,
+            startSeconds: Math.max(0, startTime),
           });
         }
       },
@@ -125,22 +130,23 @@ const Player = forwardRef(function Player({ onEnded, onReady, onTimeUpdate, onSt
         playerRef.current?.pauseVideo?.();
       },
       seekTo: (time) => {
-        playerRef.current?.seekTo?.(time, true);
+        playerRef.current?.seekTo?.(Math.max(0, time), true);
       },
-      getCurrentTime: () => {
-        return playerRef.current?.getCurrentTime?.() ?? 0;
+      setVolume: (vol) => {
+        playerRef.current?.setVolume?.(Math.max(0, Math.min(100, vol)));
       },
-      getDuration: () => {
-        return playerRef.current?.getDuration?.() ?? 0;
-      },
-      getState: () => {
-        return playerRef.current?.getPlayerState?.() ?? -1;
-      },
+      getCurrentTime: () => playerRef.current?.getCurrentTime?.() ?? 0,
+      getDuration: () => playerRef.current?.getDuration?.() ?? 0,
+      getState: () => playerRef.current?.getPlayerState?.() ?? -1,
     }),
     [ready]
   );
 
-  return <div className="yt-player-wrapper" ref={containerRef} />;
+  return (
+    <div className="yt-player-wrapper" aria-hidden="true">
+      <div ref={containerRef} />
+    </div>
+  );
 });
 
 export default Player;

@@ -1,5 +1,29 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from "react";
-import socket from "../socket";
+import { useState, useEffect, useRef, useCallback } from "react";
+import {
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Disc3,
+  Flame,
+  Heart,
+  Link2,
+  ListMusic,
+  LogOut,
+  MessageCircle,
+  Music2,
+  Pause,
+  Play,
+  Plus,
+  RotateCcw,
+  SkipBack,
+  SkipForward,
+  Sparkles,
+  Volume2,
+  VolumeX,
+  X,
+} from "lucide-react";
+import socket, { getClientId } from "../socket";
 import Player from "../components/Player";
 import ChatPanel from "../components/ChatPanel";
 import {
@@ -16,239 +40,347 @@ function mergeMessages(existing, incoming) {
   return Array.from(byId.values()).sort((a, b) => a.timestamp - b.timestamp);
 }
 
-export default function RoomScreen({ userName, roomCode, initialRoomState, onLeave }) {
-  /* ─── State ──────────────────────────────────── */
-  const [roomState, setRoomState] = useState(null);
-  const [activeTab, setActiveTab] = useState("playing"); // 'playing' | 'queue' | 'chat'
+const REACTION_META = {
+  heart: { Icon: Heart, color: "text-accent", fill: true, label: "Love this" },
+  flame: { Icon: Flame, color: "text-accent-soft", fill: true, label: "Fire" },
+  sparkles: { Icon: Sparkles, color: "text-[#f3d18d]", fill: false, label: "Vibe" },
+  music: { Icon: Music2, color: "text-sage", fill: false, label: "Jam" },
+};
+
+export default function RoomScreen({
+  userName,
+  roomCode,
+  initialRoomState,
+  onLeave,
+}) {
+  const [clientId] = useState(() => getClientId());
+  const [roomState, setRoomState] = useState(initialRoomState || null);
+  const [sideTab, setSideTab] = useState("queue"); // desktop: 'queue' | 'chat'
+  const [mobileTab, setMobileTab] = useState("playing"); // mobile: 'playing' | 'queue' | 'chat'
+
   const [songUrl, setSongUrl] = useState("");
   const [isAddingSong, setIsAddingSong] = useState(false);
   const [addSongError, setAddSongError] = useState("");
+
   const [playerTime, setPlayerTime] = useState(0);
   const [playerDuration, setPlayerDuration] = useState(0);
-  const [copied, setCopied] = useState(false);
-  const [chatMessages, setChatMessages] = useState([]);
+  const [playerError, setPlayerError] = useState("");
+  const [volume, setVolume] = useState(85);
+  const [muted, setMuted] = useState(false);
+
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
+  const [chatMessages, setChatMessages] = useState(
+    initialRoomState?.messages || []
+  );
   const [unreadCount, setUnreadCount] = useState(0);
-  const [showChatDesktop, setShowChatDesktop] = useState(false);
   const [connectedSocketId, setConnectedSocketId] = useState(socket.id || null);
+  const [isConnected, setIsConnected] = useState(socket.connected);
+  const [reactions, setReactions] = useState([]);
 
   const playerRef = useRef(null);
-  const lastVideoIdRef = useRef(null);
-  const syncLockRef = useRef(false); // prevent sync loops
-  const isLoadingVideoRef = useRef(false); // audio fix: guard during video load
-  const syncTimeoutRef = useRef(null); // audio fix: debounce sync
+  const lastVideoKeyRef = useRef(null); // `${videoId}:${trackVersion}`
+  const isLoadingVideoRef = useRef(false);
+  const syncTimeoutRef = useRef(null);
+  const loadFallbackRef = useRef(null);
+  const roomStateRef = useRef(roomState);
+  roomStateRef.current = roomState;
+
+  const sideTabRef = useRef(sideTab);
+  sideTabRef.current = sideTab;
+  const mobileTabRef = useRef(mobileTab);
+  mobileTabRef.current = mobileTab;
 
   /* ─── Derived ────────────────────────────────── */
   const currentSong = roomState?.currentSong || null;
   const queue = roomState?.queue || [];
   const users = roomState?.users || [];
-  const isPlaying = roomState?.isPlaying || false;
-  const myUser = users.find((u) => u.id === socket.id);
-  const partnerUser = users.find((u) => u.id !== socket.id);
+  const isPlaying = Boolean(roomState?.isPlaying);
+  const hasEnded = Boolean(roomState?.hasEnded);
+  const currentIndex = roomState?.currentIndex ?? -1;
+  const trackVersion = roomState?.trackVersion ?? 0;
+  const partnerUser = users.find(
+    (u) => u.clientId !== clientId && u.id !== connectedSocketId
+  );
 
-  /* ─── Track socket.id reactively ───────────────── */
+  /* ─── Track connection + automatic rejoin on reconnect ── */
   useEffect(() => {
-    const onConnect = () => setConnectedSocketId(socket.id);
-    socket.on("connect", onConnect);
-    // If already connected, set immediately
-    if (socket.connected) setConnectedSocketId(socket.id);
-    return () => socket.off("connect", onConnect);
-  }, []);
+    const handleConnect = () => {
+      setIsConnected(true);
+      setConnectedSocketId(socket.id);
+      socket.timeout(6000).emit(
+        "rejoin-room",
+        { code: roomCode, name: userName, clientId },
+        (err, res) => {
+          if (!err && res?.success && res.state) {
+            setRoomState(res.state);
+            setChatMessages((prev) =>
+              mergeMessages(prev, res.state.messages || [])
+            );
+          }
+        }
+      );
+    };
 
-  /* ─── Refs for latest tab/chat state (avoids stale closures) ── */
-  const activeTabRef = useRef(activeTab);
-  activeTabRef.current = activeTab;
-  const showChatDesktopRef = useRef(showChatDesktop);
-  showChatDesktopRef.current = showChatDesktop;
+    const handleDisconnect = () => {
+      setIsConnected(false);
+    };
 
-  /* ─── Socket Events ──────────────────────────── */
+    socket.on("connect", handleConnect);
+    socket.on("disconnect", handleDisconnect);
+
+    if (socket.connected) {
+      setIsConnected(true);
+      setConnectedSocketId(socket.id);
+    }
+
+    return () => {
+      socket.off("connect", handleConnect);
+      socket.off("disconnect", handleDisconnect);
+    };
+  }, [roomCode, userName, clientId]);
+
+  /* ─── Socket room events ─────────────────────── */
   useEffect(() => {
     const handleRoomState = (state) => {
       setRoomState(state);
-      if (state.messages) {
+      if (state?.messages) {
         setChatMessages((prev) => mergeMessages(prev, state.messages));
       }
     };
 
     const handleNewMessage = (msg) => {
       setChatMessages((prev) => mergeMessages(prev, [msg]));
-      // Count unread if not on chat tab (mobile) or chat panel closed (desktop)
-      if (activeTabRef.current !== "chat" && !showChatDesktopRef.current) {
+      const isDesktop = window.innerWidth >= 1024;
+      const viewingChat = isDesktop
+        ? sideTabRef.current === "chat"
+        : mobileTabRef.current === "chat";
+      if (!viewingChat && msg.type === "user" && msg.clientId !== clientId) {
         setUnreadCount((c) => c + 1);
       }
     };
 
+    const handleReaction = (rx) => {
+      const left = 18 + Math.random() * 64;
+      setReactions((prev) => [...prev.slice(-12), { ...rx, left }]);
+      setTimeout(() => {
+        setReactions((prev) => prev.filter((item) => item.id !== rx.id));
+      }, 2400);
+    };
+
     socket.on("room-state", handleRoomState);
     socket.on("new-message", handleNewMessage);
+    socket.on("reaction", handleReaction);
+
     return () => {
       socket.off("room-state", handleRoomState);
       socket.off("new-message", handleNewMessage);
+      socket.off("reaction", handleReaction);
     };
-  }, []); // stable: no deps needed, uses refs for latest values
+  }, [clientId]);
 
+  /* ─── Initial state fetch fallback ───────────── */
   useEffect(() => {
     if (initialRoomState) {
       setRoomState(initialRoomState);
-      setChatMessages((prev) => mergeMessages(prev, initialRoomState.messages || []));
+      setChatMessages((prev) =>
+        mergeMessages(prev, initialRoomState.messages || [])
+      );
     }
-
     socket.timeout(5000).emit("get-room-state", {}, (err, res) => {
       if (!err && res?.success && res.state) {
         setRoomState(res.state);
-        setChatMessages((prev) => mergeMessages(prev, res.state.messages || []));
+        setChatMessages((prev) =>
+          mergeMessages(prev, res.state.messages || [])
+        );
       }
     });
   }, [initialRoomState]);
 
-  /* ─── Sync player with server state (FIXED) ──── */
+  /* ─── Sync YouTube player with server state ──── */
   useEffect(() => {
-    if (!roomState || !playerRef.current || syncLockRef.current) return;
-    // Audio fix: skip sync while a video is still loading/buffering
-    if (isLoadingVideoRef.current) return;
+    if (!roomState || !playerRef.current) return;
 
     const player = playerRef.current;
     const serverVideoId = currentSong?.videoId;
     const serverTime = roomState.currentTime || 0;
-    const serverPlaying = roomState.isPlaying;
+    const serverPlaying = Boolean(roomState.isPlaying);
+    const videoKey = serverVideoId ? `${serverVideoId}:${trackVersion}` : null;
 
-    // Video changed → load new video
-    if (serverVideoId && serverVideoId !== lastVideoIdRef.current) {
-      lastVideoIdRef.current = serverVideoId;
-      syncLockRef.current = true;
-      isLoadingVideoRef.current = true; // Audio fix: lock sync during load
+    if (!serverVideoId) {
+      lastVideoKeyRef.current = null;
+      isLoadingVideoRef.current = false;
+      player.pause?.();
+      setPlayerTime(0);
+      setPlayerDuration(0);
+      setPlayerError("");
+      return;
+    }
+
+    // Track changed OR explicit replay (trackVersion bumped!)
+    if (videoKey !== lastVideoKeyRef.current) {
+      lastVideoKeyRef.current = videoKey;
+      isLoadingVideoRef.current = true;
+      setPlayerError("");
+      setPlayerTime(serverTime);
+
+      if (loadFallbackRef.current) clearTimeout(loadFallbackRef.current);
+      if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
+
       player.loadVideo(serverVideoId, serverTime);
 
-      // The onStateChange handler will unlock when PLAYING (state=1)
-      // Fallback timeout in case onStateChange never fires PLAYING
-      if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
-      syncTimeoutRef.current = setTimeout(() => {
+      loadFallbackRef.current = setTimeout(() => {
         isLoadingVideoRef.current = false;
-        syncLockRef.current = false;
-        if (serverPlaying) {
+        if (roomStateRef.current?.isPlaying) {
           player.play();
         } else {
           player.pause();
         }
-      }, 5000);
+      }, 4500);
       return;
     }
 
-    // No video
-    if (!serverVideoId) {
-      lastVideoIdRef.current = null;
-      return;
-    }
+    if (isLoadingVideoRef.current) return;
 
-    // Same video: sync play state (debounced to avoid thrashing)
     if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
     syncTimeoutRef.current = setTimeout(() => {
       const localState = player.getState();
-      const isLocallyPlaying = localState === 1; // 1 = PLAYING
+      const isLocallyPlaying = localState === 1;
 
       if (serverPlaying && !isLocallyPlaying && localState !== 3) {
-        // Don't call play() if currently buffering (state 3)
+        if (localState === 0) {
+          player.seekTo(0);
+        }
         player.play();
       } else if (!serverPlaying && isLocallyPlaying) {
         player.pause();
       }
 
-      // Sync time (increased tolerance from 2s to 3s for remote users)
-      const localTime = player.getCurrentTime();
-      if (Math.abs(localTime - serverTime) > 3) {
-        player.seekTo(serverTime);
+      if (!hasEnded) {
+        const localTime = player.getCurrentTime();
+        if (Math.abs(localTime - serverTime) > 3) {
+          player.seekTo(serverTime);
+        }
       }
-    }, 300); // 300ms debounce
+    }, 220);
 
     return () => {
       if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
     };
-  }, [roomState]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [roomState, currentSong?.videoId, trackVersion, hasEnded]);
 
-  /* ─── Player time update callback ────────────── */
+  /* ─── Sync volume ────────────────────────────── */
+  useEffect(() => {
+    playerRef.current?.setVolume?.(muted ? 0 : volume);
+  }, [volume, muted]);
+
+  /* ─── Player callbacks ───────────────────────── */
+  const handlePlayerReady = useCallback(() => {
+    playerRef.current?.setVolume?.(muted ? 0 : volume);
+    // If a song was already in roomState before YT iframe finished loading, load it now
+    const st = roomStateRef.current;
+    if (st?.currentSong?.videoId) {
+      lastVideoKeyRef.current = null;
+      setRoomState({ ...st });
+    }
+  }, [muted, volume]);
+
   const handleTimeUpdate = useCallback((time, duration) => {
     setPlayerTime(time);
-    if (duration) setPlayerDuration(duration);
+    if (duration > 0) setPlayerDuration(duration);
   }, []);
 
-  /* ─── Player events ──────────────────────────── */
   const handleSongEnded = useCallback(() => {
-    socket.emit("song-ended");
-  }, []);
-
-  /* ─── Audio fix: handle YouTube state changes ── */
-  const handlePlayerStateChange = useCallback((ytState) => {
-    // YT states: -1=unstarted, 0=ended, 1=playing, 2=paused, 3=buffering, 5=cued
-    if (ytState === 1 || ytState === 2) {
-      // Video is now playing or paused → it's loaded, clear the lock
-      if (isLoadingVideoRef.current) {
-        isLoadingVideoRef.current = false;
-        syncLockRef.current = false;
-        if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
-      }
-    } else if (ytState === -1) {
-      // Error or unstarted — also clear lock to prevent permanent deadlock
-      isLoadingVideoRef.current = false;
-      syncLockRef.current = false;
-    }
-  }, []);
-
-  /* ─── Chat ───────────────────────────────────── */
-  const handleSendMessage = useCallback((text) => {
-    return new Promise((resolve) => {
-      socket.timeout(8000).emit("send-message", { text }, (err, res) => {
-        if (err) {
-          resolve({ success: false, error: "Server took too long to send it." });
-          return;
-        }
-
-        if (res?.success) {
-          if (res.message) {
-            setChatMessages((prev) => mergeMessages(prev, [res.message]));
-          }
-          if (res.state) setRoomState(res.state);
-        }
-
-        resolve(res || { success: false, error: "Message did not send." });
-      });
+    const st = roomStateRef.current;
+    if (!st?.currentSong) return;
+    socket.emit("song-ended", {
+      songId: st.currentSong.id,
+      trackVersion: st.trackVersion,
     });
   }, []);
 
-  const clearUnread = useCallback(() => {
-    setUnreadCount(0);
+  const handlePlayerStateChange = useCallback((ytState) => {
+    if (ytState === 1 || ytState === 2 || ytState === -1) {
+      isLoadingVideoRef.current = false;
+      if (loadFallbackRef.current) clearTimeout(loadFallbackRef.current);
+    }
   }, []);
+
+  const handlePlayerError = useCallback((code) => {
+    const messages = {
+      101: "This video's owner disabled embedded playback.",
+      150: "This video's owner disabled embedded playback.",
+      100: "This video was removed or made private.",
+      2: "Invalid YouTube video ID.",
+    };
+    setPlayerError(
+      messages[code] || "Couldn't play this track. Try another YouTube link."
+    );
+  }, []);
+
+  /* ─── Actions ────────────────────────────────── */
+  const handleSendMessage = useCallback(
+    (text) =>
+      new Promise((resolve) => {
+        socket.timeout(10000).emit("send-message", { text }, (err, res) => {
+          if (err) {
+            resolve({
+              success: false,
+              error: "Couldn't reach the server. Checking connection…",
+            });
+            return;
+          }
+          if (res?.success) {
+            if (res.message) {
+              setChatMessages((prev) => mergeMessages(prev, [res.message]));
+            }
+            if (res.state) setRoomState(res.state);
+          }
+          resolve(res || { success: false, error: "Message didn't send." });
+        });
+      }),
+    []
+  );
+
   const handlePlayPause = () => {
     if (!currentSong) return;
-    const time = playerRef.current?.getCurrentTime() || 0;
+    const ytState = playerRef.current?.getState?.();
     if (isPlaying) {
+      const time = playerRef.current?.getCurrentTime?.() || 0;
       socket.emit("pause", { time });
+    } else if (hasEnded || ytState === 0) {
+      socket.emit("play-song", { index: currentIndex });
     } else {
+      const time = playerRef.current?.getCurrentTime?.() || 0;
       socket.emit("play", { time });
     }
   };
 
   const handleSkip = () => socket.emit("skip");
   const handlePrevious = () => socket.emit("previous");
-
-  /* ─── Play specific song from queue ─────────── */
-  const handlePlaySong = (index) => {
-    socket.emit("play-song", { index });
-  };
+  const handlePlaySong = (index) => socket.emit("play-song", { index });
+  const handleRemoveSong = (songId) => socket.emit("remove-song", { songId });
+  const handleMoveSong = (fromIndex, toIndex) =>
+    socket.emit("reorder-queue", { fromIndex, toIndex });
+  const handleReaction = (type) => socket.emit("send-reaction", { type });
 
   const handleSeek = (e) => {
     if (!playerDuration) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const time = pct * playerDuration;
+    setPlayerTime(time);
     socket.emit("seek", { time });
   };
 
-  /* ─── Add song ───────────────────────────────── */
-  const handleAddSong = async () => {
+  const handleAddSong = async (e) => {
+    e?.preventDefault?.();
     const url = songUrl.trim();
-    if (!url) return;
+    if (!url || isAddingSong) return;
 
     const videoId = extractVideoId(url);
     if (!videoId) {
-      alert("Invalid YouTube URL");
+      setAddSongError("Paste a valid YouTube or youtu.be link.");
       return;
     }
 
@@ -256,7 +388,7 @@ export default function RoomScreen({ userName, roomCode, initialRoomState, onLea
     setAddSongError("");
     try {
       const info = await fetchVideoInfo(url, videoId);
-      socket.timeout(8000).emit(
+      socket.timeout(10000).emit(
         "add-song",
         {
           videoId,
@@ -268,7 +400,7 @@ export default function RoomScreen({ userName, roomCode, initialRoomState, onLea
         (err, res) => {
           setIsAddingSong(false);
           if (err || !res?.success) {
-            setAddSongError(res?.error || "Could not add that song. Try again.");
+            setAddSongError(res?.error || "Couldn't add that song. Try again.");
             return;
           }
           if (res.state) setRoomState(res.state);
@@ -277,524 +409,666 @@ export default function RoomScreen({ userName, roomCode, initialRoomState, onLea
       );
     } catch {
       setIsAddingSong(false);
-      setAddSongError("Could not add that song. Try again.");
+      setAddSongError("Couldn't add that song. Try again.");
     }
   };
 
-  /* ─── Remove song ────────────────────────────── */
-  const handleRemoveSong = (songId) => {
-    socket.emit("remove-song", { songId });
-  };
-
-  /* ─── Copy room code ─────────────────────────── */
   const handleCopyCode = async () => {
     try {
       await navigator.clipboard.writeText(roomCode);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 1800);
     } catch {
-      /* fallback: ignore */
+      /* ignore */
     }
   };
 
-  /* ─── Visualizer bars memo ───────────────────── */
-  const vizBars = useMemo(
-    () =>
-      Array.from({ length: 24 }, (_, i) => (
-        <div
-          key={i}
-          className={`viz-bar ${!isPlaying ? "paused" : ""}`}
-          style={{ animationDelay: `${i * 0.05}s` }}
-        />
-      )),
-    [isPlaying]
+  const handleCopyInviteLink = async () => {
+    try {
+      const url = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(
+        roomCode
+      )}`;
+      await navigator.clipboard.writeText(url);
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 2000);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const openChatDesktop = () => {
+    setSideTab("chat");
+    setUnreadCount(0);
+  };
+
+  const openChatMobile = () => {
+    setMobileTab("chat");
+    setUnreadCount(0);
+  };
+
+  const seekPct =
+    playerDuration > 0 ? Math.min(100, (playerTime / playerDuration) * 100) : 0;
+
+  /* ─── Shared Queue Content ───────────────────── */
+  const renderQueuePanel = () => (
+    <div className="flex flex-col h-full min-h-0">
+      {/* Add URL composer */}
+      <form
+        onSubmit={handleAddSong}
+        className="p-3.5 border-b border-border-subtle"
+      >
+        <div className="flex items-center gap-2 bg-bg border border-border-subtle focus-within:border-accent/55 rounded-xl pl-3.5 pr-1.5 py-1.5 transition-colors">
+          <Plus className="w-4 h-4 text-ink-dim shrink-0" />
+          <input
+            id="add-song-input"
+            type="text"
+            className="flex-1 min-w-0 bg-transparent text-sm text-ink placeholder:text-ink-dim outline-none"
+            placeholder="Paste a YouTube link…"
+            value={songUrl}
+            onChange={(e) => {
+              setSongUrl(e.target.value);
+              if (addSongError) setAddSongError("");
+            }}
+          />
+          <button
+            type="submit"
+            disabled={isAddingSong || !songUrl.trim()}
+            className="px-3.5 py-1.5 rounded-lg bg-accent hover:bg-accent-soft text-[#0d0c0e] text-xs font-semibold disabled:opacity-30 transition-colors shrink-0 cursor-pointer disabled:cursor-not-allowed"
+          >
+            {isAddingSong ? "Adding…" : "Add"}
+          </button>
+        </div>
+        {addSongError && (
+          <p className="mt-2 px-1 text-[11px] font-medium text-danger">
+            {addSongError}
+          </p>
+        )}
+      </form>
+
+      {/* Queue list */}
+      <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2">
+        {queue.length === 0 ? (
+          <div className="h-full flex flex-col items-center justify-center text-center px-6 py-12">
+            <div className="w-11 h-11 rounded-full bg-surface-raised border border-border-subtle flex items-center justify-center mb-3">
+              <ListMusic className="w-5 h-5 text-ink-dim" strokeWidth={1.6} />
+            </div>
+            <p className="text-sm font-medium text-ink-muted">Queue is empty</p>
+            <p className="text-xs text-ink-dim mt-1 max-w-[210px]">
+              Paste any YouTube song link above to start listening together.
+            </p>
+          </div>
+        ) : (
+          queue.map((song, idx) => {
+            const isCurrent = idx === currentIndex;
+            const isCurrentFinished = isCurrent && hasEnded && !isPlaying;
+
+            return (
+              <div
+                key={song.id}
+                onClick={() => handlePlaySong(idx)}
+                className={`group flex items-center gap-3 p-2.5 rounded-2xl border transition-all cursor-pointer animate-enter ${
+                  isCurrent
+                    ? "bg-surface-overlay border-accent/35"
+                    : "bg-surface-raised/60 border-transparent hover:bg-surface-raised hover:border-border-subtle"
+                }`}
+              >
+                {/* Thumbnail */}
+                <div className="relative w-12 h-12 rounded-xl overflow-hidden bg-bg shrink-0">
+                  <img
+                    src={song.thumbnail || getThumbnail(song.videoId)}
+                    alt=""
+                    className={`w-full h-full object-cover transition-opacity ${
+                      isCurrent ? "opacity-100" : "opacity-75 group-hover:opacity-100"
+                    }`}
+                  />
+                  {isCurrent && isPlaying && (
+                    <div className="absolute inset-0 bg-black/45 flex items-center justify-center">
+                      <div className="flex items-end gap-[2.5px] h-3.5">
+                        {[0, 1, 2].map((i) => (
+                          <div
+                            key={i}
+                            className="eq-bar"
+                            style={{ animationDelay: `${i * 0.16}s` }}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {isCurrentFinished && (
+                    <div className="absolute inset-0 bg-black/55 flex items-center justify-center">
+                      <RotateCcw className="w-4 h-4 text-accent-soft" />
+                    </div>
+                  )}
+                </div>
+
+                {/* Metadata */}
+                <div className="flex-1 min-w-0">
+                  <p
+                    className={`text-[13px] font-medium truncate ${
+                      isCurrent ? "text-ink" : "text-ink/85"
+                    }`}
+                  >
+                    {song.title || "Untitled Song"}
+                  </p>
+                  <div className="flex items-center gap-1.5 mt-0.5 text-[11px] text-ink-dim truncate">
+                    <span className="truncate">{song.channelName || "YouTube"}</span>
+                    <span>·</span>
+                    <span className="shrink-0 text-ink-muted">
+                      {isCurrentFinished ? "Tap to replay" : song.addedBy}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Reorder + remove controls */}
+                <div
+                  className="flex items-center gap-0.5 shrink-0"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleMoveSong(idx, idx - 1)}
+                    disabled={idx === 0}
+                    className="p-1 text-ink-dim hover:text-ink disabled:opacity-20 transition-colors cursor-pointer disabled:cursor-default"
+                    title="Move up"
+                    aria-label="Move song up"
+                  >
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleMoveSong(idx, idx + 1)}
+                    disabled={idx === queue.length - 1}
+                    className="p-1 text-ink-dim hover:text-ink disabled:opacity-20 transition-colors cursor-pointer disabled:cursor-default"
+                    title="Move down"
+                    aria-label="Move song down"
+                  >
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveSong(song.id)}
+                    className="p-1 text-ink-dim hover:text-danger transition-colors cursor-pointer ml-0.5"
+                    title="Remove from queue"
+                    aria-label="Remove song"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </div>
   );
 
-  /* ─── Seek bar percentage ────────────────────── */
-  const seekPct =
-    playerDuration > 0 ? (playerTime / playerDuration) * 100 : 0;
-
-  /* ─── Render ─────────────────────────────────── */
   return (
-    <div className="antialiased overflow-x-hidden min-h-screen bg-[#06080F] text-[#F0F0F5] font-body">
+    <div className="min-h-dvh lg:h-dvh lg:overflow-hidden bg-bg text-ink flex flex-col relative">
+      <div className="grain-overlay" />
+
+      {/* Subtle ambient backdrop tinted by current track */}
+      {currentSong && (
+        <div
+          className="pointer-events-none fixed inset-0 opacity-20 blur-[100px] scale-110 transition-all duration-1000"
+          style={{
+            backgroundImage: `url(${currentSong.thumbnail || getThumbnail(currentSong.videoId)})`,
+            backgroundSize: "cover",
+            backgroundPosition: "center",
+          }}
+        />
+      )}
+      <div
+        className="pointer-events-none fixed inset-0"
+        style={{
+          background:
+            "radial-gradient(circle at 35% 30%, rgba(232,106,90,0.06), rgba(13,12,14,0.88) 70%)",
+        }}
+      />
+
       {/* Hidden YouTube Player */}
       <Player
         ref={playerRef}
+        onReady={handlePlayerReady}
         onEnded={handleSongEnded}
         onTimeUpdate={handleTimeUpdate}
         onStateChange={handlePlayerStateChange}
+        onError={handlePlayerError}
       />
 
-      {/* ── TOP BAR ─────────────────────────────── */}
-      <nav className="flex justify-between items-center w-full px-6 py-4 fixed top-0 z-50 bg-slate-950/40 backdrop-blur-xl">
-        <div className="flex items-center gap-3">
-          <span className="text-xl font-black text-slate-100 italic font-headline tracking-tight">
-            SyncListen
-          </span>
-          <button
-            onClick={handleCopyCode}
-            className="bg-surface-container-highest px-3 py-1 rounded-full text-[10px] font-bold tracking-widest text-primary uppercase hover:bg-surface-container-high transition-colors cursor-pointer"
-            title="Click to copy"
-          >
-            {copied ? "Copied!" : `#${roomCode}`}
-          </button>
-        </div>
-
-        <div className="flex items-center gap-2">
-          {/* Presence avatars */}
-          <div className="flex -space-x-3 overflow-hidden">
-            {users.map((u, idx) => (
-              <div
-                key={u.id}
-                className="relative inline-block h-8 w-8 rounded-full ring-2 ring-surface"
-              >
-                <div
-                  className={`h-full w-full rounded-full flex items-center justify-center text-[11px] font-bold ${
-                    idx === 0
-                      ? "bg-gradient-to-br from-primary-container to-primary text-white"
-                      : "bg-gradient-to-br from-secondary-container to-secondary text-white"
-                  }`}
-                >
-                  {u.name?.[0]?.toUpperCase() || "?"}
-                </div>
-                <span className="absolute bottom-0 right-0 block h-2 w-2 rounded-full bg-tertiary ring-1 ring-surface" />
-              </div>
-            ))}
-            {/* Empty slot if only 1 user */}
-            {users.length < 2 && (
-              <div className="relative inline-block h-8 w-8 rounded-full ring-2 ring-surface">
-                <div className="h-full w-full rounded-full flex items-center justify-center text-[11px] font-bold bg-surface-container-highest text-outline">
-                  ?
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Names */}
-          <span className="text-[10px] text-on-surface-variant font-semibold hidden sm:block">
-            {users.map((u) => u.name).join(" & ") ||
-              userName}
-          </span>
-
-          {/* Sync indicator */}
-          <div className="flex items-center gap-1.5 bg-surface-container-high px-2.5 py-1 rounded-full">
-            <div
-              className={`w-1.5 h-1.5 rounded-full sync-dot ${
-                users.length >= 2 ? "bg-tertiary" : "bg-outline"
+      {/* ── TOP HEADER ─────────────────────────────────── */}
+      <header className="relative z-20 shrink-0 h-16 px-4 sm:px-6 border-b border-border-subtle bg-bg/70 backdrop-blur-xl flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-7 h-7 rounded-full border border-accent/50 flex items-center justify-center shrink-0">
+            <Disc3
+              className={`w-3.5 h-3.5 text-accent ${
+                isPlaying ? "vinyl-spinning" : ""
               }`}
             />
-            <span className="text-[10px] font-bold uppercase tracking-tighter text-on-surface">
-              {users.length >= 2 ? "In Sync" : "Waiting…"}
-            </span>
           </div>
+          <span className="font-sans font-semibold text-sm tracking-tight hidden sm:inline">
+            SyncListen
+          </span>
 
-          {/* Chat toggle (desktop) */}
+          <div className="h-4 w-px bg-border-strong hidden sm:block" />
+
+          {/* Room code copy pill */}
           <button
-            onClick={() => {
-              setShowChatDesktop((v) => !v);
-              if (!showChatDesktop) clearUnread();
-            }}
-            className={`chat-toggle-btn hidden md:flex ${showChatDesktop ? "active" : ""}`}
-            title="Toggle chat"
+            onClick={handleCopyCode}
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface-raised hover:bg-surface-overlay border border-border-subtle text-xs font-mono text-ink-muted hover:text-ink transition-colors cursor-pointer"
+            title="Copy room code"
           >
-            <span className="material-symbols-outlined text-[20px]">
-              chat_bubble
-            </span>
-            {unreadCount > 0 && (
-              <div className="chat-unread-badge">{unreadCount > 9 ? "9+" : unreadCount}</div>
+            <span>{roomCode}</span>
+            {copiedCode ? (
+              <Check className="w-3 h-3 text-sage" />
+            ) : (
+              <Copy className="w-3 h-3 text-ink-dim" />
+            )}
+          </button>
+
+          {/* Share invite link pill */}
+          <button
+            onClick={handleCopyInviteLink}
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-accent/12 hover:bg-accent/20 border border-accent/25 text-xs font-medium text-accent-soft transition-colors cursor-pointer"
+            title="Copy invite link for your partner"
+          >
+            {copiedLink ? (
+              <>
+                <Check className="w-3 h-3" />
+                <span className="hidden sm:inline">Link copied</span>
+              </>
+            ) : (
+              <>
+                <Link2 className="w-3 h-3" />
+                <span className="hidden sm:inline">Invite</span>
+              </>
             )}
           </button>
         </div>
-      </nav>
 
-      {/* ── MAIN CONTENT ────────────────────────── */}
-      <main className="pt-24 pb-32 px-6 min-h-screen relative overflow-x-hidden">
-        {/* Ambient orb */}
-        <div className="orb-pulse absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[500px] h-[500px] pointer-events-none -z-10" />
+        <div className="flex items-center gap-2.5 shrink-0">
+          {/* Live sync / connection status */}
+          <div className="flex items-center gap-2 px-3 py-1 rounded-full bg-surface-raised border border-border-subtle text-[11px] font-medium">
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                !isConnected
+                  ? "bg-danger animate-pulse"
+                  : users.length >= 2
+                    ? "bg-sage"
+                    : "bg-accent-soft animate-pulse"
+              }`}
+            />
+            <span className="text-ink-muted hidden sm:inline">
+              {!isConnected
+                ? "Reconnecting…"
+                : partnerUser
+                  ? `With ${partnerUser.name}`
+                  : "Waiting for partner"}
+            </span>
+            <span className="text-ink-muted sm:hidden">
+              {!isConnected ? "Offline" : `${users.length}/2`}
+            </span>
+          </div>
 
-        {/* ── NOW PLAYING (visible when tab = 'playing') ── */}
-        <section
-          className={`flex flex-col items-center text-center space-y-8 mt-4 ${
-            activeTab !== "playing" ? "hidden md:flex" : ""
+          <button
+            onClick={onLeave}
+            className="p-2 rounded-lg text-ink-dim hover:text-ink hover:bg-surface-raised transition-colors cursor-pointer"
+            title="Leave room"
+            aria-label="Leave room"
+          >
+            <LogOut className="w-4 h-4" />
+          </button>
+        </div>
+      </header>
+
+      {/* ── MAIN WORKSPACE ─────────────────────────────── */}
+      <div className="relative z-10 flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-[1fr_380px]">
+        {/* LEFT: Turntable / Now Playing Stage */}
+        <main
+          className={`flex-1 min-h-0 flex flex-col items-center justify-center px-6 py-8 pb-28 lg:pb-8 relative overflow-hidden ${
+            mobileTab !== "playing" ? "hidden lg:flex" : "flex"
           }`}
         >
-          {currentSong ? (
-            <>
-              {/* Visualizer + Album Art */}
-              <div className="relative w-[280px] h-[280px] group">
-                <div className="absolute inset-0 mesh-gradient opacity-40 rounded-[40px] animate-pulse" />
-                <div className="relative w-full h-full bg-surface-container-highest/30 backdrop-blur-md rounded-[40px] flex items-center justify-center overflow-hidden border border-white/5">
-                  {/* Thumbnail */}
-                  <img
-                    src={currentSong.thumbnail || getThumbnail(currentSong.videoId)}
-                    alt="Album Art"
-                    className={`w-48 h-48 rounded-2xl object-cover shadow-2xl transition-transform duration-700 ${
-                      isPlaying ? "album-spin" : "album-spin paused"
-                    }`}
+          {/* Floating real-time reactions */}
+          <div className="pointer-events-none fixed lg:absolute inset-0 overflow-hidden z-30">
+            {reactions.map((rx) => {
+              const meta = REACTION_META[rx.type] || REACTION_META.heart;
+              const Icon = meta.Icon;
+              return (
+                <div
+                  key={rx.id}
+                  className="reaction-float absolute bottom-24 flex flex-col items-center gap-1"
+                  style={{ left: `${rx.left}%` }}
+                >
+                  <Icon
+                    className={`w-7 h-7 ${meta.color} drop-shadow-lg`}
+                    fill={meta.fill ? "currentColor" : "none"}
                   />
-                  {/* Spinning ring */}
-                  <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                    <div
-                      className={`w-[240px] h-[240px] border-[1px] border-dashed border-primary/20 rounded-full ${
-                        isPlaying
-                          ? "animate-[spin_10s_linear_infinite]"
-                          : ""
-                      }`}
+                </div>
+              );
+            })}
+          </div>
+
+          {currentSong ? (
+            <div className="w-full max-w-md flex flex-col items-center text-center animate-enter">
+              {/* Tactile Vinyl Turntable */}
+              <div className="relative w-64 h-64 sm:w-72 sm:h-72 mb-8 flex items-center justify-center">
+                <div
+                  className={`w-full h-full rounded-full vinyl-disc flex items-center justify-center vinyl-spinning ${
+                    !isPlaying ? "vinyl-paused" : ""
+                  }`}
+                >
+                  <div className="w-[44%] h-[44%] rounded-full overflow-hidden border-[3px] border-bg shadow-inner relative">
+                    <img
+                      src={
+                        currentSong.thumbnail ||
+                        getThumbnail(currentSong.videoId)
+                      }
+                      alt={currentSong.title}
+                      className="w-full h-full object-cover"
                     />
+                    <div className="w-3 h-3 rounded-full bg-bg border border-white/15 absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2" />
                   </div>
                 </div>
-              </div>
-
-              {/* Visualizer bars */}
-              <div className="flex items-end justify-center gap-[3px] h-8">
-                {vizBars}
               </div>
 
               {/* Song info */}
-              <div className="space-y-2">
-                <h1 className="text-3xl font-headline font-bold tracking-tight text-on-surface">
+              <div className="space-y-1.5 mb-6 w-full px-2">
+                <h1 className="font-display text-3xl sm:text-4xl leading-tight text-ink line-clamp-2">
                   {currentSong.title || "Untitled Song"}
                 </h1>
-                <p className="text-primary font-medium tracking-wide">
-                  {currentSong.channelName}
+                <p className="text-sm text-ink-muted truncate">
+                  {currentSong.channelName || "YouTube"}
+                  <span className="mx-2 text-ink-dim">·</span>
+                  <span className="text-accent-soft">
+                    Queued by {currentSong.addedBy}
+                  </span>
                 </p>
-                <div className="flex items-center justify-center gap-2 pt-2">
-                  <span className="text-[11px] font-semibold text-on-surface-variant/60 uppercase tracking-[0.2em]">
-                    Added by
-                  </span>
-                  <span className="text-[11px] font-bold text-secondary uppercase tracking-[0.1em] px-2 py-0.5 bg-secondary-container/20 rounded-md">
-                    {currentSong.addedBy} 💜
-                  </span>
-                </div>
+                {hasEnded && !isPlaying && (
+                  <p className="text-xs font-mono uppercase tracking-[0.14em] text-accent-soft pt-1">
+                    Track finished — tap to replay
+                  </p>
+                )}
+                {playerError && (
+                  <p className="text-xs text-danger pt-1">{playerError}</p>
+                )}
               </div>
 
-              {/* Seek bar */}
-              <div className="w-full max-w-sm space-y-3 px-2">
+              {/* Hairline seek bar */}
+              <div className="w-full space-y-2 mb-7">
                 <div
-                  className="seek-container h-1.5 w-full bg-surface-container-highest rounded-full overflow-hidden"
+                  className="seek-track h-4 flex items-center relative"
                   onClick={handleSeek}
                 >
-                  <div
-                    className="h-full bg-gradient-to-r from-primary-container to-secondary-container rounded-full relative transition-[width] duration-300"
-                    style={{ width: `${seekPct}%` }}
-                  >
-                    <div className="seek-thumb" />
+                  <div className="w-full h-[3px] rounded-full bg-border-strong relative overflow-visible">
+                    <div
+                      className="h-full rounded-full bg-accent transition-[width] duration-200 relative"
+                      style={{ width: `${seekPct}%` }}
+                    >
+                      <span className="seek-knob absolute right-0 top-1/2 w-3 h-3 rounded-full bg-ink shadow-md" />
+                    </div>
                   </div>
                 </div>
-                <div className="flex justify-between text-[10px] font-bold text-outline uppercase tracking-widest">
+                <div className="flex justify-between font-mono text-[11px] text-ink-dim">
                   <span>{formatTime(playerTime)}</span>
                   <span>{formatTime(playerDuration)}</span>
                 </div>
               </div>
 
-              {/* Playback controls */}
-              <div className="flex items-center gap-10">
+              {/* Primary playback controls */}
+              <div className="flex items-center justify-center gap-7 mb-7">
                 <button
                   onClick={handlePrevious}
-                  className="text-on-surface-variant hover:text-primary transition-colors"
+                  className="p-2.5 text-ink-muted hover:text-ink transition-colors cursor-pointer"
+                  title="Previous / restart"
+                  aria-label="Previous song"
                 >
-                  <span className="material-symbols-outlined text-3xl">
-                    skip_previous
-                  </span>
+                  <SkipBack className="w-5 h-5" fill="currentColor" />
                 </button>
+
                 <button
                   onClick={handlePlayPause}
-                  className="w-20 h-20 rounded-full bg-gradient-to-br from-primary-container to-secondary-container flex items-center justify-center celestial-glow hover:scale-105 active:scale-95 transition-all duration-300"
+                  className="w-16 h-16 rounded-full bg-ink hover:bg-accent-soft text-[#0d0c0e] flex items-center justify-center shadow-[0_12px_32px_rgba(0,0,0,0.45)] active:scale-95 transition-all cursor-pointer"
+                  title={
+                    isPlaying
+                      ? "Pause"
+                      : hasEnded
+                        ? "Replay song"
+                        : "Play"
+                  }
+                  aria-label={isPlaying ? "Pause" : hasEnded ? "Replay" : "Play"}
                 >
-                  <span
-                    className="material-symbols-outlined text-white text-5xl"
-                    style={{ fontVariationSettings: "'FILL' 1" }}
-                  >
-                    {isPlaying ? "pause" : "play_arrow"}
-                  </span>
+                  {isPlaying ? (
+                    <Pause className="w-6 h-6" fill="currentColor" />
+                  ) : hasEnded ? (
+                    <RotateCcw className="w-6 h-6" strokeWidth={2.2} />
+                  ) : (
+                    <Play className="w-6 h-6 ml-0.5" fill="currentColor" />
+                  )}
                 </button>
+
                 <button
                   onClick={handleSkip}
-                  className="text-on-surface-variant hover:text-primary transition-colors"
+                  className="p-2.5 text-ink-muted hover:text-ink transition-colors cursor-pointer"
+                  title="Next song"
+                  aria-label="Next song"
                 >
-                  <span className="material-symbols-outlined text-3xl">
-                    skip_next
-                  </span>
+                  <SkipForward className="w-5 h-5" fill="currentColor" />
                 </button>
               </div>
-            </>
-          ) : (
-            /* Empty state */
-            <div className="flex flex-col items-center justify-center pt-20 space-y-4">
-              <div className="w-32 h-32 rounded-full border-2 border-dashed border-outline-variant/30 flex items-center justify-center">
-                <span className="material-symbols-outlined text-6xl text-outline/30">
-                  music_note
-                </span>
-              </div>
-              <h2 className="text-xl font-headline font-bold text-on-surface-variant">
-                Waiting for a song…
-              </h2>
-              <p className="text-sm text-outline max-w-xs">
-                Paste a YouTube link in the queue below to start listening
-                together.
-              </p>
-            </div>
-          )}
-        </section>
 
-        {/* ── QUEUE SECTION ─────────────────────── */}
-        <section
-          className={`mt-16 space-y-6 max-w-lg mx-auto ${
-            activeTab !== "queue" ? "hidden md:block" : ""
-          }`}
-        >
-          <div className="flex items-center justify-between">
-            <h3 className="font-headline text-xl font-bold tracking-tight">
-              Up Next
-            </h3>
-            <span className="text-xs font-bold text-outline-variant uppercase tracking-widest">
-              {queue.length} {queue.length === 1 ? "Track" : "Tracks"}
-            </span>
-          </div>
+              {/* Reaction strip + subtle volume */}
+              <div className="w-full flex items-center justify-between gap-4 pt-4 border-t border-border-subtle">
+                <div className="flex items-center gap-1">
+                  {Object.entries(REACTION_META).map(([type, meta]) => {
+                    const Icon = meta.Icon;
+                    return (
+                      <button
+                        key={type}
+                        onClick={() => handleReaction(type)}
+                        className="p-2 rounded-full hover:bg-surface-raised text-ink-dim hover:text-ink active:scale-90 transition-all cursor-pointer"
+                        title={meta.label}
+                        aria-label={meta.label}
+                      >
+                        <Icon className="w-4 h-4" />
+                      </button>
+                    );
+                  })}
+                </div>
 
-          {/* Add to queue */}
-          <div className="relative group">
-            <input
-              id="add-song-input"
-              type="text"
-              className="w-full bg-surface-container-lowest border-none rounded-xl py-4 pl-12 pr-24 text-sm font-medium focus:ring-1 focus:ring-primary/40 placeholder:text-outline/50 transition-all"
-              placeholder="Paste YouTube URL…"
-              value={songUrl}
-              onChange={(e) => setSongUrl(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") handleAddSong();
-              }}
-            />
-            <span className="material-symbols-outlined absolute left-4 top-1/2 -translate-y-1/2 text-outline/60">
-              add_circle
-            </span>
-            <button
-              onClick={handleAddSong}
-              disabled={isAddingSong || !songUrl.trim()}
-              className="absolute right-2 top-1/2 -translate-y-1/2 gradient-button text-white text-xs font-bold px-4 py-2 rounded-lg disabled:opacity-30 transition-opacity"
-            >
-              {isAddingSong ? "Adding…" : "Add"}
-            </button>
-          </div>
-          {addSongError && (
-            <p className="text-xs text-error font-semibold px-1">
-              {addSongError}
-            </p>
-          )}
-
-          {/* Queue items */}
-          <div className="space-y-3">
-            {queue.map((song, idx) => {
-              const isCurrent = idx === roomState?.currentIndex;
-              return (
-                <div
-                  key={song.id}
-                  onClick={() => handlePlaySong(idx)}
-                  className={`queue-item-enter flex items-center gap-4 p-3 rounded-2xl transition-colors group cursor-pointer ${
-                    isCurrent
-                      ? "bg-surface-container-high border-l-[3px] border-primary-container"
-                      : "bg-surface-container-low hover:bg-surface-container-high"
-                  }`}
-                >
-                  {/* Thumbnail */}
-                  <div className="w-12 h-12 rounded-lg overflow-hidden bg-surface-container-highest flex-shrink-0 relative">
-                    <img
-                      src={song.thumbnail || getThumbnail(song.videoId)}
-                      alt=""
-                      className={`w-full h-full object-cover ${
-                        !isCurrent ? "opacity-60" : ""
-                      }`}
-                    />
-                    {isCurrent && isPlaying && (
-                      <div className="absolute inset-0 bg-black/40 flex items-center justify-center">
-                        <div className="flex items-end gap-[2px] h-4">
-                          {[0, 1, 2].map((i) => (
-                            <div
-                              key={i}
-                              className="viz-bar !w-[2px] !h-4"
-                              style={{
-                                animationDelay: `${i * 0.15}s`,
-                              }}
-                            />
-                          ))}
-                        </div>
-                      </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => setMuted((m) => !m)}
+                    className="p-1.5 text-ink-dim hover:text-ink transition-colors cursor-pointer"
+                    aria-label={muted ? "Unmute" : "Mute"}
+                  >
+                    {muted || volume === 0 ? (
+                      <VolumeX className="w-4 h-4" />
+                    ) : (
+                      <Volume2 className="w-4 h-4" />
                     )}
-                  </div>
-
-                  {/* Song info */}
-                  <div className="flex-1 min-w-0">
-                    <h4
-                      className={`text-sm font-bold truncate ${
-                        !isCurrent ? "opacity-60" : ""
-                      }`}
-                    >
-                      {song.title || "Untitled Song"}
-                    </h4>
-                    <p
-                      className={`text-[11px] text-outline font-medium ${
-                        !isCurrent ? "opacity-60" : ""
-                      }`}
-                    >
-                      {song.channelName}
-                    </p>
-                  </div>
-
-                  {/* Added by tag */}
-                  <div className="text-right flex items-center gap-2">
-                    <span
-                      className={`text-[9px] font-bold uppercase px-2 py-0.5 rounded ${
-                        song.addedBy === userName
-                          ? "text-primary-container bg-primary-container/10"
-                          : "text-secondary bg-secondary-container/10"
-                      } ${!isCurrent ? "opacity-60" : ""}`}
-                    >
-                      {song.addedBy}
-                    </span>
-                    {/* Remove button */}
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleRemoveSong(song.id);
-                      }}
-                      className="opacity-0 group-hover:opacity-100 transition-opacity text-outline hover:text-error text-sm"
-                      title="Remove from queue"
-                    >
-                      <span className="material-symbols-outlined text-[18px]">
-                        close
-                      </span>
-                    </button>
-                  </div>
+                  </button>
+                  <input
+                    type="range"
+                    min="0"
+                    max="100"
+                    value={muted ? 0 : volume}
+                    onChange={(e) => {
+                      setMuted(false);
+                      setVolume(Number(e.target.value));
+                    }}
+                    className="w-20 accent-[#e86a5a] cursor-pointer"
+                    aria-label="Volume"
+                  />
                 </div>
-              );
-            })}
-
-            {/* Empty queue */}
-            {queue.length === 0 && (
-              <div className="flex flex-col items-center justify-center py-12 text-center">
-                <div className="w-20 h-20 rounded-full border border-dashed border-outline-variant/30 flex items-center justify-center mb-4">
-                  <span className="material-symbols-outlined text-3xl text-outline/30">
-                    queue_music
-                  </span>
+              </div>
+            </div>
+          ) : (
+            /* Empty listening stage */
+            <div className="max-w-sm text-center space-y-5 animate-enter">
+              <div className="w-28 h-28 mx-auto rounded-full vinyl-disc flex items-center justify-center opacity-80">
+                <div className="w-9 h-9 rounded-full bg-surface-raised border border-border-strong flex items-center justify-center">
+                  <Music2 className="w-4 h-4 text-ink-dim" />
                 </div>
-                <p className="text-sm text-outline">
-                  Add a song to get started 🎵
+              </div>
+              <div className="space-y-2">
+                <h2 className="font-display text-3xl text-ink">
+                  Nothing spinning yet
+                </h2>
+                <p className="text-sm text-ink-muted leading-relaxed">
+                  Paste a YouTube link in the queue to start the session.
                 </p>
               </div>
+              <button
+                onClick={() => setMobileTab("queue")}
+                className="lg:hidden inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-accent text-[#0d0c0e] text-xs font-semibold cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Add a song
+              </button>
+            </div>
+          )}
+        </main>
+
+        {/* RIGHT (Desktop): Bordered Queue | Chat Sidebar */}
+        <aside className="hidden lg:flex flex-col h-full min-h-0 border-l border-border-subtle bg-surface/75 backdrop-blur-xl">
+          <div className="grid grid-cols-2 p-1.5 border-b border-border-subtle shrink-0">
+            <button
+              onClick={() => setSideTab("queue")}
+              className={`flex items-center justify-center gap-2 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+                sideTab === "queue"
+                  ? "bg-surface-overlay text-ink border border-border-subtle"
+                  : "text-ink-dim hover:text-ink-muted"
+              }`}
+            >
+              <ListMusic className="w-3.5 h-3.5" />
+              <span>Queue</span>
+              {queue.length > 0 && (
+                <span className="font-mono text-[10px] text-ink-dim">
+                  {queue.length}
+                </span>
+              )}
+            </button>
+            <button
+              onClick={openChatDesktop}
+              className={`relative flex items-center justify-center gap-2 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+                sideTab === "chat"
+                  ? "bg-surface-overlay text-ink border border-border-subtle"
+                  : "text-ink-dim hover:text-ink-muted"
+              }`}
+            >
+              <MessageCircle className="w-3.5 h-3.5" />
+              <span>Notes</span>
+              {unreadCount > 0 && (
+                <span className="min-w-4 h-4 px-1 rounded-full bg-accent text-[#0d0c0e] text-[10px] font-bold flex items-center justify-center">
+                  {unreadCount > 9 ? "9+" : unreadCount}
+                </span>
+              )}
+            </button>
+          </div>
+
+          <div className="flex-1 min-h-0">
+            {sideTab === "queue" ? (
+              renderQueuePanel()
+            ) : (
+              <ChatPanel
+                messages={chatMessages}
+                onSend={handleSendMessage}
+                socketId={connectedSocketId}
+                clientId={clientId}
+                isConnected={isConnected}
+              />
             )}
           </div>
-        </section>
+        </aside>
 
-        {/* ── CHAT SECTION (Mobile, visible when tab = 'chat') ── */}
-        <section
-          className={`mt-8 max-w-lg mx-auto ${
-            activeTab !== "chat" ? "hidden" : ""
-          } md:hidden`}
-          style={{ height: "calc(100vh - 200px)" }}
-        >
-          {activeTab === "chat" && (
-            <ChatPanel
-              messages={chatMessages}
-              userName={userName}
-              onSend={handleSendMessage}
-              socketId={connectedSocketId}
-            />
-          )}
-        </section>
-      </main>
+        {/* MOBILE: Queue / Chat views */}
+        {mobileTab !== "playing" && (
+          <section className="lg:hidden flex-1 min-h-0 flex flex-col pb-[76px] bg-surface/60 backdrop-blur-md">
+            {/* Compact mini player strip */}
+            {currentSong && (
+              <div className="shrink-0 flex items-center gap-3 px-4 py-2.5 border-b border-border-subtle bg-bg/85">
+                <img
+                  src={currentSong.thumbnail || getThumbnail(currentSong.videoId)}
+                  alt=""
+                  className="w-9 h-9 rounded-lg object-cover shrink-0"
+                />
+                <div
+                  className="flex-1 min-w-0 cursor-pointer"
+                  onClick={() => setMobileTab("playing")}
+                >
+                  <p className="text-xs font-medium text-ink truncate">
+                    {currentSong.title}
+                  </p>
+                  <p className="text-[10px] text-ink-dim truncate">
+                    {hasEnded && !isPlaying
+                      ? "Finished · Tap to replay"
+                      : isPlaying
+                        ? "Playing in sync"
+                        : "Paused"}
+                  </p>
+                </div>
+                <button
+                  onClick={handlePlayPause}
+                  className="w-8 h-8 rounded-full bg-ink text-[#0d0c0e] flex items-center justify-center shrink-0"
+                  aria-label={isPlaying ? "Pause" : "Play"}
+                >
+                  {isPlaying ? (
+                    <Pause className="w-3.5 h-3.5" fill="currentColor" />
+                  ) : hasEnded ? (
+                    <RotateCcw className="w-3.5 h-3.5" />
+                  ) : (
+                    <Play className="w-3.5 h-3.5 ml-0.5" fill="currentColor" />
+                  )}
+                </button>
+              </div>
+            )}
 
-      {/* ── DESKTOP CHAT SIDE PANEL ────────────────── */}
-      {showChatDesktop && (
-        <div className="chat-side-panel hidden md:flex flex-col pt-[72px]">
-          <ChatPanel
-            messages={chatMessages}
-            userName={userName}
-            onSend={handleSendMessage}
-            socketId={connectedSocketId}
-          />
-        </div>
-      )}
+            <div className="flex-1 min-h-0">
+              {mobileTab === "queue" ? (
+                renderQueuePanel()
+              ) : (
+                <ChatPanel
+                  messages={chatMessages}
+                  onSend={handleSendMessage}
+                  socketId={connectedSocketId}
+                  clientId={clientId}
+                  isConnected={isConnected}
+                />
+              )}
+            </div>
+          </section>
+        )}
+      </div>
 
-      {/* ── BOTTOM NAV (Mobile) ─────────────────── */}
-      <nav className="fixed bottom-0 left-0 w-full z-50 flex justify-around items-center px-8 pb-8 pt-4 bg-slate-950/60 backdrop-blur-2xl rounded-t-[40px] shadow-[0_-10px_40px_rgba(233,30,140,0.1)] md:hidden">
-        <button
-          onClick={() => setActiveTab("playing")}
-          className={`flex flex-col items-center justify-center transition-all duration-300 ${
-            activeTab === "playing"
-              ? "text-pink-500 scale-110"
-              : "text-slate-500 hover:text-slate-200"
-          }`}
-        >
-          <span
-            className="material-symbols-outlined"
-            style={{
-              fontVariationSettings:
-                activeTab === "playing" ? "'FILL' 1" : "'FILL' 0",
-            }}
-          >
-            music_note
-          </span>
-          <span className="font-headline text-[10px] font-semibold uppercase tracking-widest mt-1">
-            Playing
-          </span>
-          {activeTab === "playing" && (
-            <div className="w-1 h-1 bg-pink-500 rounded-full mt-1" />
-          )}
-        </button>
-        <button
-          onClick={() => setActiveTab("queue")}
-          className={`flex flex-col items-center justify-center transition-all duration-300 ${
-            activeTab === "queue"
-              ? "text-pink-500 scale-110"
-              : "text-slate-500 hover:text-slate-200"
-          }`}
-        >
-          <span
-            className="material-symbols-outlined"
-            style={{
-              fontVariationSettings:
-                activeTab === "queue" ? "'FILL' 1" : "'FILL' 0",
-            }}
-          >
-            queue_music
-          </span>
-          <span className="font-headline text-[10px] font-semibold uppercase tracking-widest mt-1">
-            Queue
-          </span>
-          {activeTab === "queue" && (
-            <div className="w-1 h-1 bg-pink-500 rounded-full mt-1" />
-          )}
-        </button>
-        <button
-          onClick={() => {
-            setActiveTab("chat");
-            clearUnread();
-          }}
-          className={`flex flex-col items-center justify-center transition-all duration-300 relative ${
-            activeTab === "chat"
-              ? "text-pink-500 scale-110"
-              : "text-slate-500 hover:text-slate-200"
-          }`}
-        >
-          <span
-            className="material-symbols-outlined"
-            style={{
-              fontVariationSettings:
-                activeTab === "chat" ? "'FILL' 1" : "'FILL' 0",
-            }}
-          >
-            chat_bubble
-          </span>
-          <span className="font-headline text-[10px] font-semibold uppercase tracking-widest mt-1">
-            Chat
-          </span>
-          {activeTab === "chat" && (
-            <div className="w-1 h-1 bg-pink-500 rounded-full mt-1" />
-          )}
-          {activeTab !== "chat" && unreadCount > 0 && (
-            <div className="chat-unread-badge">{unreadCount > 9 ? "9+" : unreadCount}</div>
-          )}
-        </button>
+      {/* ── MOBILE BOTTOM NAV ──────────────────────────── */}
+      <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-30 h-[68px] px-4 pb-safe bg-bg/90 backdrop-blur-xl border-t border-border-subtle flex items-center justify-around">
+        {[
+          { id: "playing", label: "Playing", Icon: Disc3 },
+          { id: "queue", label: "Queue", Icon: ListMusic, count: queue.length },
+          { id: "chat", label: "Notes", Icon: MessageCircle, badge: unreadCount },
+        ].map(({ id, label, Icon, count, badge }) => {
+          const active = mobileTab === id;
+          return (
+            <button
+              key={id}
+              onClick={() => (id === "chat" ? openChatMobile() : setMobileTab(id))}
+              className={`relative flex flex-col items-center gap-1 px-5 py-1.5 rounded-xl transition-colors ${
+                active ? "text-accent" : "text-ink-dim"
+              }`}
+            >
+              <Icon className="w-5 h-5" strokeWidth={active ? 2.2 : 1.7} />
+              <span className="text-[10px] font-medium">
+                {label}
+                {count > 0 && id === "queue" ? ` (${count})` : ""}
+              </span>
+              {badge > 0 && !active && (
+                <span className="absolute top-1 right-3 min-w-4 h-4 px-1 rounded-full bg-accent text-[#0d0c0e] text-[9px] font-bold flex items-center justify-center">
+                  {badge > 9 ? "9+" : badge}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </nav>
     </div>
   );

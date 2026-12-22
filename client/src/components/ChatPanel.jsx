@@ -1,27 +1,33 @@
 import { useState, useRef, useEffect } from "react";
+import { Send, MessageCircle } from "lucide-react";
 
 /**
  * ChatPanel — real-time chat component for SyncListen.
- * Renders messages with proper alignment (self vs partner vs system),
- * auto-scrolls, and supports Enter to send.
+ * Matches ownership via stable clientId (with socketId fallback) so reconnects
+ * never flip message alignment.
  */
-export default function ChatPanel({ messages, userName, onSend, socketId }) {
+export default function ChatPanel({ messages, onSend, socketId, clientId, isConnected }) {
   const [text, setText] = useState("");
   const [error, setError] = useState("");
   const [isSending, setIsSending] = useState(false);
   const scrollRef = useRef(null);
   const inputRef = useRef(null);
 
-  // Auto-scroll to bottom on new messages
   useEffect(() => {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
   }, [messages.length]);
 
-  const handleSend = async () => {
+  const handleSend = async (e) => {
+    e?.preventDefault?.();
     const trimmed = text.trim();
     if (!trimmed || isSending) return;
+
+    if (!isConnected) {
+      setError("Reconnecting to the room… wait a moment and try again.");
+      return;
+    }
 
     setIsSending(true);
     setError("");
@@ -35,15 +41,8 @@ export default function ChatPanel({ messages, userName, onSend, socketId }) {
       return;
     }
 
-    setError(result?.error || "Message did not send. Try again.");
+    setError(result?.error || "Couldn't send that message. Try again.");
     inputRef.current?.focus();
-  };
-
-  const handleKeyDown = (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      handleSend();
-    }
   };
 
   const formatTimestamp = (ts) => {
@@ -52,32 +51,20 @@ export default function ChatPanel({ messages, userName, onSend, socketId }) {
   };
 
   return (
-    <div className="chat-panel flex flex-col h-full">
-      {/* Chat header */}
-      <div className="flex items-center gap-2 px-4 py-3 border-b border-white/5">
-        <span className="material-symbols-outlined text-secondary text-[18px]">
-          chat_bubble
-        </span>
-        <h3 className="font-headline text-sm font-bold tracking-tight text-on-surface">
-          Messages
-        </h3>
-        <span className="text-[10px] font-bold text-outline-variant uppercase tracking-widest ml-auto">
-          {messages.length} {messages.length === 1 ? "msg" : "msgs"}
-        </span>
-      </div>
-
-      {/* Messages area */}
+    <div className="flex flex-col h-full min-h-0">
+      {/* Messages list */}
       <div
         ref={scrollRef}
-        className="flex-1 overflow-y-auto px-4 py-3 space-y-3 chat-scroll"
+        className="flex-1 min-h-0 overflow-y-auto px-4 py-4 space-y-3"
       >
         {messages.length === 0 && (
-          <div className="flex flex-col items-center justify-center h-full text-center opacity-40">
-            <span className="material-symbols-outlined text-4xl text-outline/40 mb-3">
-              forum
-            </span>
-            <p className="text-xs text-outline font-medium">
-              No messages yet. Say hi! 💜
+          <div className="h-full flex flex-col items-center justify-center text-center px-6 py-12">
+            <div className="w-11 h-11 rounded-full bg-surface-raised border border-border-subtle flex items-center justify-center mb-3">
+              <MessageCircle className="w-5 h-5 text-ink-dim" strokeWidth={1.6} />
+            </div>
+            <p className="text-sm font-medium text-ink-muted">No notes yet</p>
+            <p className="text-xs text-ink-dim mt-1 max-w-[200px]">
+              Drop a message while the track plays.
             </p>
           </div>
         )}
@@ -85,83 +72,81 @@ export default function ChatPanel({ messages, userName, onSend, socketId }) {
         {messages.map((msg) => {
           if (msg.type === "system") {
             return (
-              <div key={msg.id} className="chat-msg-system">
-                <span className="text-[10px] text-outline/60 font-medium italic">
+              <div key={msg.id} className="flex justify-center py-1">
+                <span className="text-[11px] text-ink-dim bg-surface-raised/60 px-3 py-1 rounded-full border border-border-subtle">
                   {msg.text}
                 </span>
               </div>
             );
           }
 
-          const isSelf = msg.senderId === socketId;
+          const isSelf =
+            (msg.clientId && clientId && msg.clientId === clientId) ||
+            (socketId && msg.senderId === socketId);
+
           return (
             <div
               key={msg.id}
-              className={`chat-msg-row ${isSelf ? "chat-msg-self" : "chat-msg-other"}`}
+              className={`flex flex-col animate-enter ${isSelf ? "items-end" : "items-start"}`}
             >
-              {/* Avatar for other user */}
               {!isSelf && (
-                <div className="chat-avatar bg-gradient-to-br from-secondary-container to-secondary">
-                  {msg.sender?.[0]?.toUpperCase() || "?"}
-                </div>
-              )}
-
-              <div className={`chat-bubble ${isSelf ? "chat-bubble-self" : "chat-bubble-other"}`}>
-                {!isSelf && (
-                  <span className="chat-sender text-secondary">
-                    {msg.sender}
-                  </span>
-                )}
-                <p className="chat-text">{msg.text}</p>
-                <span className="chat-time">
-                  {formatTimestamp(msg.timestamp)}
+                <span className="text-[10px] font-medium text-ink-dim mb-1 px-1">
+                  {msg.sender}
                 </span>
-              </div>
-
-              {/* Avatar for self */}
-              {isSelf && (
-                <div className="chat-avatar bg-gradient-to-br from-primary-container to-primary">
-                  {msg.sender?.[0]?.toUpperCase() || "?"}
-                </div>
               )}
+              <div
+                className={`max-w-[82%] px-3.5 py-2.5 rounded-2xl text-[13.5px] leading-relaxed break-words ${
+                  isSelf
+                    ? "bg-accent text-[#0d0c0e] font-medium rounded-br-sm"
+                    : "bg-surface-overlay text-ink border border-border-subtle rounded-bl-sm"
+                }`}
+              >
+                <p>{msg.text}</p>
+              </div>
+              <span className="font-mono text-[9.5px] text-ink-dim mt-1 px-1">
+                {formatTimestamp(msg.timestamp)}
+              </span>
             </div>
           );
         })}
       </div>
 
-      {/* Input area */}
-      <div className="px-4 py-3 border-t border-white/5">
-        <div className="relative">
+      {/* Composer */}
+      <form
+        onSubmit={handleSend}
+        className="p-3 border-t border-border-subtle bg-surface/80 backdrop-blur-md"
+      >
+        <div className="flex items-center gap-2 bg-bg border border-border-subtle focus-within:border-accent/50 rounded-full pl-4 pr-1.5 py-1.5 transition-colors">
           <input
             ref={inputRef}
             id="chat-input"
             type="text"
-            className="w-full bg-surface-container-lowest border-none rounded-xl py-3 pl-4 pr-14 text-sm font-medium focus:ring-1 focus:ring-secondary/40 placeholder:text-outline/40 transition-all outline-none"
-            placeholder="Type a message…"
+            className="flex-1 min-w-0 bg-transparent border-none text-sm text-ink placeholder:text-ink-dim outline-none"
+            placeholder={isConnected ? "Write a note…" : "Reconnecting…"}
             value={text}
-            onChange={(e) => setText(e.target.value)}
-            onKeyDown={handleKeyDown}
+            onChange={(e) => {
+              setText(e.target.value);
+              if (error) setError("");
+            }}
             maxLength={500}
             autoComplete="off"
           />
           <button
-            type="button"
-            onClick={handleSend}
+            type="submit"
             disabled={!text.trim() || isSending}
-            className="absolute right-2 top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg bg-gradient-to-br from-secondary-container to-secondary flex items-center justify-center disabled:opacity-20 transition-opacity hover:scale-105 active:scale-95"
+            className="w-8 h-8 rounded-full bg-accent text-[#0d0c0e] flex items-center justify-center shrink-0 disabled:opacity-25 hover:bg-accent-soft active:scale-95 transition-all cursor-pointer disabled:cursor-not-allowed"
             title="Send message"
+            aria-label="Send message"
           >
-            <span className="material-symbols-outlined text-white text-[18px]">
-              send
-            </span>
+            <Send className="w-3.5 h-3.5" strokeWidth={2.2} />
           </button>
         </div>
         {error && (
-          <p className="mt-2 text-[11px] font-semibold text-error">
+          <p className="mt-2 px-2 text-[11px] font-medium text-danger">
             {error}
           </p>
         )}
-      </div>
+      </form>
     </div>
   );
 }

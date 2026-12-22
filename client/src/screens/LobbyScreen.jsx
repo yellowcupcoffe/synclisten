@@ -1,255 +1,395 @@
-import { useState } from "react";
-import socket from "../socket";
+import { useState, useEffect } from "react";
+import { ArrowRight, Disc3, Lock, Radio, Users } from "lucide-react";
+import socket, { SERVER_URL, getClientId } from "../socket";
 
 export default function LobbyScreen({ onJoined }) {
-  const [name, setName] = useState("");
-  const [showJoin, setShowJoin] = useState(false);
+  const [mode, setMode] = useState("create"); // "create" | "join"
+  const [name, setName] = useState(() => {
+    try {
+      return localStorage.getItem("synclisten_name") || "";
+    } catch {
+      return "";
+    }
+  });
   const [roomInput, setRoomInput] = useState("");
-  const [accessCode, setAccessCode] = useState(import.meta.env.VITE_ACCESS_CODE || "");
+  const [accessCode, setAccessCode] = useState(
+    import.meta.env.VITE_ACCESS_CODE || ""
+  );
+  const [accessCodeRequired, setAccessCodeRequired] = useState(false);
+  const [serverStatus, setServerStatus] = useState("checking"); // checking | online | waking
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
 
-  const needsAccessCode = !import.meta.env.VITE_ACCESS_CODE; // show input only if not baked in
+  const hasBakedAccessCode = Boolean(import.meta.env.VITE_ACCESS_CODE);
+
+  // Auto-fill room code from ?room=ROSE-4821 invite link
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const roomParam = params.get("room");
+      if (roomParam) {
+        setRoomInput(roomParam.toUpperCase());
+        setMode("join");
+      }
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  // Probe server health so we know if a private passcode is required & wake sleeping Render dyno
+  useEffect(() => {
+    let active = true;
+    const wakeTimer = setTimeout(() => {
+      if (active) setServerStatus("waking");
+    }, 2500);
+
+    fetch(`${SERVER_URL}/api/health`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active) return;
+        clearTimeout(wakeTimer);
+        setServerStatus("online");
+        if (data && typeof data.accessCodeRequired === "boolean") {
+          setAccessCodeRequired(data.accessCodeRequired);
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        clearTimeout(wakeTimer);
+        setServerStatus("waking");
+      });
+
+    return () => {
+      active = false;
+      clearTimeout(wakeTimer);
+    };
+  }, []);
+
+  useEffect(() => {
+    const onConnect = () => setServerStatus("online");
+    socket.on("connect", onConnect);
+    if (socket.connected) setServerStatus("online");
+    return () => socket.off("connect", onConnect);
+  }, []);
+
+  const persistName = (val) => {
+    setName(val);
+    try {
+      localStorage.setItem("synclisten_name", val);
+    } catch {
+      /* ignore */
+    }
+  };
 
   const emitWithTimeout = (event, payload, callback) => {
-    socket.timeout(8000).emit(event, payload, (err, res) => {
+    socket.timeout(12000).emit(event, payload, (err, res) => {
       if (err) {
-        callback({ success: false, error: "Server took too long to respond. Try again." });
+        callback({
+          success: false,
+          error: "Server is taking a moment to respond. Please try again.",
+        });
         return;
       }
       callback(res);
     });
   };
 
-  const handleCreate = () => {
-    if (!name.trim()) {
-      setError("Enter your name first ✦");
+  const handleSubmit = (e) => {
+    e?.preventDefault?.();
+    const safeName = name.trim();
+    if (!safeName) {
+      setError("Please enter your name first.");
       return;
     }
-    setLoading(true);
-    setError("");
-    emitWithTimeout("create-room", { name: name.trim(), accessCode }, (res) => {
-      setLoading(false);
-      if (res?.success) {
-        onJoined(name.trim(), res.code, res.state);
-      } else {
-        setError(res?.error || "Failed to create session.");
-      }
-    });
-  };
 
-  const handleJoin = () => {
-    if (!name.trim()) {
-      setError("Enter your name first ✦");
+    const clientId = getClientId();
+
+    if (mode === "create") {
+      setLoading(true);
+      setError("");
+      emitWithTimeout(
+        "create-room",
+        { name: safeName, accessCode: accessCode.trim(), clientId },
+        (res) => {
+          setLoading(false);
+          if (res?.success) {
+            onJoined(safeName, res.code, res.state);
+          } else {
+            if (res?.error?.toLowerCase().includes("passcode")) {
+              setAccessCodeRequired(true);
+            }
+            setError(res?.error || "Could not create a room. Try again.");
+          }
+        }
+      );
       return;
     }
-    if (!roomInput.trim()) {
-      setError("Enter a room code ✦");
+
+    const safeCode = roomInput.trim().toUpperCase();
+    if (!safeCode) {
+      setError("Enter the room code your partner shared (e.g. ROSE-4821).");
       return;
     }
+
     setLoading(true);
     setError("");
     emitWithTimeout(
       "join-room",
-      { code: roomInput.trim().toUpperCase(), name: name.trim(), accessCode },
+      {
+        code: safeCode,
+        name: safeName,
+        accessCode: accessCode.trim(),
+        clientId,
+      },
       (res) => {
         setLoading(false);
         if (res?.success) {
-          onJoined(name.trim(), res.code, res.state);
+          onJoined(safeName, res.code, res.state);
         } else {
-          setError(res?.error || "Could not join. Check the code.");
+          if (res?.error?.toLowerCase().includes("passcode")) {
+            setAccessCodeRequired(true);
+          }
+          setError(res?.error || "Could not join that room. Check the code.");
         }
       }
     );
   };
 
+  const showPasscodeField = accessCodeRequired && !hasBakedAccessCode;
+
   return (
-    <div className="bg-surface font-body text-on-surface min-h-screen overflow-hidden flex items-center justify-center relative">
-      {/* Celestial Background */}
-      <div className="fixed inset-0 bg-radial-celestial z-0" />
-      <div className="orb w-96 h-96 bg-primary top-[-10%] left-[-10%]" />
-      <div className="orb w-80 h-80 bg-secondary bottom-[5%] right-[-5%]" />
+    <div className="min-h-dvh bg-bg text-ink relative overflow-hidden flex flex-col">
+      <div className="grain-overlay" />
 
-      {/* Floating particles */}
-      <div className="fixed inset-0 opacity-20 pointer-events-none z-0">
-        <svg width="100%" height="100%">
-          <circle cx="10%" cy="20%" r="1" fill="#fff" />
-          <circle cx="35%" cy="45%" r="1.5" fill="#E91E8C" />
-          <circle cx="70%" cy="15%" r="1" fill="#fff" />
-          <circle cx="85%" cy="80%" r="2" fill="#B24BFF" />
-          <circle cx="45%" cy="90%" r="1" fill="#fff" />
-          <circle cx="15%" cy="70%" r="1.2" fill="#E91E8C" />
-        </svg>
-      </div>
+      {/* Subtle warm radial glow — restrained, non-slop */}
+      <div
+        className="pointer-events-none fixed inset-0"
+        style={{
+          background:
+            "radial-gradient(ellipse 65% 50% at 50% 0%, rgba(232,106,90,0.09), transparent 70%), radial-gradient(ellipse 40% 40% at 85% 90%, rgba(242,158,116,0.05), transparent 70%)",
+        }}
+      />
 
-      {/* Main Content */}
-      <main className="relative z-10 w-full px-6 flex flex-col items-center">
-        <div className="w-full max-w-[420px] bg-surface-variant/40 backdrop-blur-2xl p-10 rounded-lg flex flex-col items-center text-center border-t border-white/10 shadow-2xl">
-          {/* Branding */}
-          <header className="mb-10">
-            <h1 className="text-[28px] font-headline font-extrabold tracking-tighter gradient-text">
-              SyncListen
-            </h1>
-            <p className="text-on-surface-variant italic text-sm mt-1 font-medium tracking-wide">
-              Listen together, miles apart
-            </p>
-          </header>
+      {/* Minimal top header */}
+      <header className="relative z-10 w-full max-w-5xl mx-auto px-6 py-6 flex items-center justify-between">
+        <div className="flex items-center gap-2.5">
+          <div className="w-7 h-7 rounded-full border border-accent/50 flex items-center justify-center">
+            <Disc3 className="w-3.5 h-3.5 text-accent" />
+          </div>
+          <span className="font-sans font-semibold text-sm tracking-tight text-ink">
+            SyncListen
+          </span>
+        </div>
 
-          <div className="w-full space-y-6">
-            {/* Name Input */}
-            <div className="text-left w-full">
-              <label
-                htmlFor="username"
-                className="block text-[11px] font-bold uppercase tracking-widest text-on-surface-variant mb-2 px-1"
+        <div className="flex items-center gap-2 text-[11px] font-medium text-ink-dim bg-surface/70 border border-border-subtle px-3 py-1.5 rounded-full">
+          <span
+            className={`w-1.5 h-1.5 rounded-full ${
+              serverStatus === "online"
+                ? "bg-sage"
+                : "bg-accent-soft animate-pulse"
+            }`}
+          />
+          <span>
+            {serverStatus === "online"
+              ? "Ready"
+              : serverStatus === "waking"
+                ? "Waking server…"
+                : "Connecting…"}
+          </span>
+        </div>
+      </header>
+
+      {/* Main split / editorial hero */}
+      <main className="relative z-10 flex-1 w-full max-w-5xl mx-auto px-6 py-6 lg:py-12 grid lg:grid-cols-[1.1fr_0.9fr] gap-12 lg:gap-16 items-center">
+        {/* Left editorial story */}
+        <section className="space-y-6 text-center lg:text-left">
+          <div className="inline-flex items-center gap-2 text-[11px] font-mono uppercase tracking-[0.18em] text-accent-soft">
+            <Radio className="w-3.5 h-3.5" />
+            <span>Listening room for two</span>
+          </div>
+
+          <h1 className="font-display text-5xl sm:text-6xl lg:text-[68px] leading-[1.02] tracking-tight text-ink">
+            Same song,
+            <br />
+            <em className="italic text-accent-soft">same second.</em>
+          </h1>
+
+          <p className="text-[15px] sm:text-base text-ink-muted leading-relaxed max-w-md mx-auto lg:mx-0">
+            Open a private room, drop in YouTube links, and listen together in
+            tight sync — with a shared queue, live notes, and instant reactions.
+          </p>
+
+          {/* Subtle how-it-works */}
+          <div className="hidden lg:flex items-center gap-6 pt-4 text-xs text-ink-dim">
+            <div className="flex items-center gap-2">
+              <span className="font-mono text-ink-muted">01</span>
+              <span>Start a room</span>
+            </div>
+            <span className="w-4 h-px bg-border-strong" />
+            <div className="flex items-center gap-2">
+              <span className="font-mono text-ink-muted">02</span>
+              <span>Share the link or code</span>
+            </div>
+            <span className="w-4 h-px bg-border-strong" />
+            <div className="flex items-center gap-2">
+              <span className="font-mono text-ink-muted">03</span>
+              <span>Press play together</span>
+            </div>
+          </div>
+        </section>
+
+        {/* Right card: crystal-clear Start / Join tabs */}
+        <section className="w-full max-w-[420px] mx-auto lg:ml-auto lg:mr-0">
+          <div className="bg-surface/90 backdrop-blur-xl border border-border-subtle rounded-3xl p-6 sm:p-7 shadow-[0_24px_80px_rgba(0,0,0,0.5)]">
+            {/* Segmented control: no confusion between Start & Join */}
+            <div className="grid grid-cols-2 p-1 rounded-2xl bg-bg border border-border-subtle mb-6">
+              <button
+                type="button"
+                id="tab-create"
+                onClick={() => {
+                  setMode("create");
+                  setError("");
+                }}
+                className={`py-2.5 px-3 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+                  mode === "create"
+                    ? "bg-surface-overlay text-ink shadow-sm border border-border-subtle"
+                    : "text-ink-dim hover:text-ink-muted"
+                }`}
               >
-                Your Alias
-              </label>
-              <input
-                id="username"
-                type="text"
-                className="w-full bg-[#161B26] border-none rounded-md px-5 py-4 text-on-surface placeholder:text-slate-600 focus:ring-2 focus:ring-primary-container transition-all duration-300 outline-none"
-                placeholder="E.g. Stardust Traveler"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && handleCreate()}
-              />
+                Start a room
+              </button>
+              <button
+                type="button"
+                id="tab-join"
+                onClick={() => {
+                  setMode("join");
+                  setError("");
+                }}
+                className={`py-2.5 px-3 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+                  mode === "join"
+                    ? "bg-surface-overlay text-ink shadow-sm border border-border-subtle"
+                    : "text-ink-dim hover:text-ink-muted"
+                }`}
+              >
+                Join a room
+              </button>
             </div>
 
-            {/* Access Code (only shown if not baked into env) */}
-            {needsAccessCode && (
-              <div className="text-left w-full">
+            <form onSubmit={handleSubmit} className="space-y-4">
+              {/* Name field */}
+              <div>
                 <label
-                  htmlFor="access-code"
-                  className="block text-[11px] font-bold uppercase tracking-widest text-on-surface-variant mb-2 px-1"
+                  htmlFor="username"
+                  className="block text-[11px] font-medium uppercase tracking-[0.14em] text-ink-dim mb-2"
                 >
-                  Access Code
+                  Your name
                 </label>
                 <input
-                  id="access-code"
-                  type="password"
-                  className="w-full bg-[#161B26] border-none rounded-md px-5 py-4 text-on-surface placeholder:text-slate-600 focus:ring-2 focus:ring-secondary transition-all duration-300 outline-none"
-                  placeholder="Enter access code"
-                  value={accessCode}
-                  onChange={(e) => setAccessCode(e.target.value)}
+                  id="username"
+                  type="text"
+                  className="w-full bg-bg border border-border-subtle focus:border-accent/60 rounded-xl px-4 py-3 text-sm text-ink placeholder:text-ink-dim outline-none transition-colors"
+                  placeholder="e.g. Aarav"
+                  value={name}
+                  onChange={(e) => {
+                    persistName(e.target.value);
+                    if (error) setError("");
+                  }}
+                  maxLength={32}
+                  autoComplete="given-name"
                 />
               </div>
-            )}
 
-            {/* Error display */}
-            {error && (
-              <p className="text-sm text-error font-medium animate-pulse">
-                {error}
-              </p>
-            )}
-
-            {/* Create Session */}
-            <button
-              id="btn-create"
-              onClick={handleCreate}
-              disabled={loading}
-              className="w-full gradient-button celestial-glow text-white font-headline font-bold py-4 px-6 rounded-md flex items-center justify-center gap-3 active:scale-[0.98] transition-transform duration-150 disabled:opacity-50"
-            >
-              <span className="material-symbols-outlined text-[20px]">
-                auto_awesome
-              </span>
-              {loading ? "Creating…" : "Create a Session"}
-            </button>
-
-            {/* Divider */}
-            <div className="flex items-center gap-4 py-2">
-              <div className="h-[1px] flex-1 bg-outline-variant/30" />
-              <span className="text-[12px] font-bold text-outline uppercase tracking-tighter">
-                or
-              </span>
-              <div className="h-[1px] flex-1 bg-outline-variant/30" />
-            </div>
-
-            {/* Join Session */}
-            {!showJoin ? (
-              <button
-                id="btn-join-toggle"
-                onClick={() => setShowJoin(true)}
-                className="w-full bg-transparent border border-outline-variant/50 hover:bg-white/5 text-on-surface font-headline font-semibold py-4 px-6 rounded-md flex items-center justify-center gap-3 transition-colors duration-300"
-              >
-                <span className="material-symbols-outlined text-[20px]">
-                  link
-                </span>
-                Join a Session
-              </button>
-            ) : (
-              <div className="space-y-3 animate-[slide-in_0.3s_ease-out]">
-                <div className="relative">
+              {/* Join room code — ONLY shown on Join tab so it's unmistakable */}
+              {mode === "join" && (
+                <div className="animate-enter">
+                  <label
+                    htmlFor="room-code-input"
+                    className="flex items-center justify-between text-[11px] font-medium uppercase tracking-[0.14em] text-ink-dim mb-2"
+                  >
+                    <span>Room code</span>
+                    <span className="normal-case tracking-normal text-[10px] text-ink-dim">
+                      From your partner's invite
+                    </span>
+                  </label>
                   <input
                     id="room-code-input"
                     type="text"
-                    className="w-full bg-[#161B26] border-none rounded-md px-5 py-4 pr-24 text-on-surface placeholder:text-slate-600 focus:ring-2 focus:ring-secondary transition-all duration-300 outline-none uppercase tracking-widest font-mono font-bold"
+                    className="w-full bg-bg border border-border-subtle focus:border-accent/60 rounded-xl px-4 py-3 text-sm font-mono uppercase tracking-[0.18em] text-ink placeholder:text-ink-dim/60 outline-none transition-colors"
                     placeholder="ROSE-4821"
                     value={roomInput}
-                    onChange={(e) => setRoomInput(e.target.value)}
-                    onKeyDown={(e) => e.key === "Enter" && handleJoin()}
+                    onChange={(e) => {
+                      setRoomInput(e.target.value.toUpperCase());
+                      if (error) setError("");
+                    }}
+                    autoComplete="off"
                     autoFocus
                   />
-                  <button
-                    id="btn-connect"
-                    onClick={handleJoin}
-                    disabled={loading}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 gradient-button text-white text-xs font-bold px-4 py-2 rounded-md disabled:opacity-50"
-                  >
-                    {loading ? "…" : "Connect"}
-                  </button>
                 </div>
-                <button
-                  onClick={() => {
-                    setShowJoin(false);
-                    setRoomInput("");
-                    setError("");
-                  }}
-                  className="text-xs text-outline hover:text-on-surface transition-colors"
-                >
-                  ← Back
-                </button>
-              </div>
-            )}
-          </div>
+              )}
 
-          {/* Footer */}
-          <footer className="mt-12">
-            <p className="text-[12px] text-slate-500 font-medium">
-              No accounts needed. Just a code and your person{" "}
-              <span className="text-secondary text-[14px]">💜</span>
-            </p>
-          </footer>
-        </div>
+              {/* Optional server-level private passcode (clearly distinct from Room code) */}
+              {showPasscodeField && (
+                <div className="animate-enter">
+                  <label
+                    htmlFor="access-code"
+                    className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-[0.14em] text-ink-dim mb-2"
+                  >
+                    <Lock className="w-3 h-3" />
+                    <span>Private passcode</span>
+                  </label>
+                  <input
+                    id="access-code"
+                    type="password"
+                    className="w-full bg-bg border border-border-subtle focus:border-accent/60 rounded-xl px-4 py-3 text-sm text-ink placeholder:text-ink-dim outline-none transition-colors"
+                    placeholder="Server passcode (not the room code)"
+                    value={accessCode}
+                    onChange={(e) => {
+                      setAccessCode(e.target.value);
+                      if (error) setError("");
+                    }}
+                  />
+                </div>
+              )}
 
-        {/* Feature badges */}
-        <div className="mt-12 flex items-center gap-8 opacity-40">
-          {[
-            { icon: "speed", label: "Ultra-Low Latency", color: "text-primary" },
-            { icon: "high_quality", label: "Hi-Fi Stream", color: "text-secondary" },
-            { icon: "all_inclusive", label: "Multi-Platform", color: "text-tertiary" },
-          ].map((f) => (
-            <div key={f.icon} className="flex flex-col items-center gap-2">
-              <div className="w-12 h-12 rounded-full bg-surface-container-highest flex items-center justify-center">
-                <span className={`material-symbols-outlined ${f.color} text-[20px]`}>
-                  {f.icon}
+              {/* Error banner */}
+              {error && (
+                <div className="rounded-xl bg-danger/10 border border-danger/25 px-3.5 py-2.5 text-xs text-danger font-medium">
+                  {error}
+                </div>
+              )}
+
+              {/* Submit button */}
+              <button
+                type="submit"
+                id="btn-submit-lobby"
+                disabled={loading}
+                className="w-full mt-2 bg-accent hover:bg-accent-soft text-[#0d0c0e] font-semibold text-sm py-3.5 px-5 rounded-xl flex items-center justify-center gap-2 transition-all active:scale-[0.985] disabled:opacity-50 cursor-pointer"
+              >
+                <span>
+                  {loading
+                    ? mode === "create"
+                      ? "Creating room…"
+                      : "Joining room…"
+                    : mode === "create"
+                      ? "Create room"
+                      : "Join room"}
                 </span>
-              </div>
-              <span className="text-[10px] font-bold uppercase tracking-widest text-slate-500">
-                {f.label}
+                {!loading && <ArrowRight className="w-4 h-4" strokeWidth={2.2} />}
+              </button>
+            </form>
+
+            {/* Reassuring footer note */}
+            <div className="mt-5 pt-4 border-t border-border-subtle flex items-center justify-center gap-2 text-[11px] text-ink-dim">
+              <Users className="w-3.5 h-3.5" />
+              <span>
+                {mode === "create"
+                  ? "You'll get a shareable link & code inside."
+                  : "No account needed — just paste the code."}
               </span>
             </div>
-          ))}
-        </div>
+          </div>
+        </section>
       </main>
-
-      {/* Side decoration */}
-      <div className="fixed right-10 top-1/2 -translate-y-1/2 hidden xl:block pointer-events-none">
-        <div className="rotate-90 origin-right">
-          <span className="text-[100px] font-black font-headline text-white/[0.03] select-none tracking-tighter">
-            RESONANCE
-          </span>
-        </div>
-      </div>
     </div>
   );
 }
