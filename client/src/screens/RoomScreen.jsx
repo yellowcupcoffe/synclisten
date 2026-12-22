@@ -83,6 +83,7 @@ export default function RoomScreen({
   const isLoadingVideoRef = useRef(false);
   const syncTimeoutRef = useRef(null);
   const loadFallbackRef = useRef(null);
+  const pendingSendsRef = useRef([]); // [{ text, resolve, timer }]
   const roomStateRef = useRef(roomState);
   roomStateRef.current = roomState;
 
@@ -151,11 +152,27 @@ export default function RoomScreen({
 
     const handleNewMessage = (msg) => {
       setChatMessages((prev) => mergeMessages(prev, [msg]));
+
+      // Also resolve pending sends if the server broadcasted the message without calling the ack callback
+      if (
+        msg.type === "user" &&
+        (msg.clientId === clientId || msg.senderId === socket.id)
+      ) {
+        const idx = pendingSendsRef.current.findIndex(
+          (p) => p.text === msg.text
+        );
+        if (idx !== -1) {
+          const [pending] = pendingSendsRef.current.splice(idx, 1);
+          clearTimeout(pending.timer);
+          pending.resolve({ success: true, message: msg });
+        }
+      }
+
       const isDesktop = window.innerWidth >= 1024;
       const viewingChat = isDesktop
         ? sideTabRef.current === "chat"
         : mobileTabRef.current === "chat";
-      if (!viewingChat && msg.type === "user" && msg.clientId !== clientId) {
+      if (!viewingChat && msg.type === "user" && msg.clientId !== clientId && msg.senderId !== socket.id) {
         setUnreadCount((c) => c + 1);
       }
     };
@@ -322,21 +339,42 @@ export default function RoomScreen({
   const handleSendMessage = useCallback(
     (text) =>
       new Promise((resolve) => {
-        socket.timeout(10000).emit("send-message", { text }, (err, res) => {
-          if (err) {
-            resolve({
-              success: false,
-              error: "Couldn't reach the server. Checking connection…",
-            });
-            return;
-          }
+        let settled = false;
+        const entry = {
+          text,
+          resolve: (result) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(entry.timer);
+            pendingSendsRef.current = pendingSendsRef.current.filter(
+              (p) => p !== entry
+            );
+            resolve(result);
+          },
+          timer: null,
+        };
+
+        entry.timer = setTimeout(() => {
+          entry.resolve({
+            success: false,
+            error: "Couldn't reach the server to deliver this note.",
+          });
+        }, 10000);
+
+        pendingSendsRef.current.push(entry);
+
+        socket.emit("send-message", { text }, (res) => {
           if (res?.success) {
             if (res.message) {
               setChatMessages((prev) => mergeMessages(prev, [res.message]));
             }
             if (res.state) setRoomState(res.state);
+            entry.resolve({ success: true, message: res.message });
+          } else {
+            entry.resolve(
+              res || { success: false, error: "Message didn't send." }
+            );
           }
-          resolve(res || { success: false, error: "Message didn't send." });
         });
       }),
     []
